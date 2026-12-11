@@ -15,7 +15,26 @@ do this, the site keeps working exactly as it did before (admin passcode
    Security so only you can read/write them directly, and adds a private
    storage bucket for future photo uploads.
 
-You can re-run this script safely later if a future update adds to it.
+4. Do the same with `supabase/migrations/0002_media_storage.sql`. This puts
+   photos and videos in that private storage bucket instead of inside the
+   database rows (full-size drone photos are far too big to keep there), and
+   lets a client who has entered a project's access code see that project's
+   photos, and no one else's.
+
+You can re-run these scripts safely later if a future update adds to them.
+
+## 1b. Turn on anonymous sign-ins (for client photo access)
+
+Clients don't have accounts. When one enters an access code, their browser
+gets a throwaway anonymous session so the storage rules can let it see that
+project's photos.
+
+1. In Supabase, go to **Authentication** → **Sign In / Providers**.
+2. Turn on **Allow anonymous sign-ins** and save.
+
+If you skip this, clients still see project names, dates and figures, but no
+photos. Anonymous sessions can't see anything on their own: the database only
+lets them read a project after its access code has been entered.
 
 ## 2. Create your operator login
 
@@ -79,5 +98,11 @@ machine):
 - The client "project access code" flow keeps working the same way for your
   clients — it now looks the code up in Supabase instead of the current
   browser's storage, which is what makes it actually usable across devices.
+- Photos and videos you add are uploaded to the private `site-media` bucket,
+  in a folder per project. Photos are stored at web size (2048 px on the long
+  edge for processed flights, 4096 px for attached media), not as the full
+  48 MP originals.
+- Deleting a project does not yet delete its files from the bucket. You can
+  clear a project's folder by hand under **Storage** → **site-media**.
 - If you don't set these variables, none of the above changes — the site
   quietly falls back to the original passcode + browser-storage behavior.

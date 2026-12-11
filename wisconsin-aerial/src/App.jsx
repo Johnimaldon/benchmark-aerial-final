@@ -387,6 +387,7 @@ function makeNewProject({ name, address, client, type, iconKey, lat, lon, mode }
 function loadImageToCanvas(dataUrl) {
   return new Promise((resolve) => {
     const img = new Image();
+    img.crossOrigin = "anonymous";
     img.onload = () => {
       const c = document.createElement("canvas");
       c.width = W; c.height = H;
@@ -403,6 +404,7 @@ function loadImageToCanvas(dataUrl) {
 function loadImageEl(src) {
   return new Promise((resolve, reject) => {
     const img = new Image();
+    img.crossOrigin = "anonymous";
     img.onload = () => resolve(img);
     img.onerror = reject;
     img.src = src;

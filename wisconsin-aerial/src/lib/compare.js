@@ -9,6 +9,7 @@ const OUT_EDGE = 1280;    // longest side of the images shown in compare/report
 export function loadImage(src) {
   return new Promise((resolve, reject) => {
     const img = new Image();
+    img.crossOrigin = "anonymous"; // stored photos come from Supabase Storage (CORS-enabled)
     img.onload = () => resolve(img);
     img.onerror = () => reject(new Error("Couldn't read that image."));
     img.src = src;
