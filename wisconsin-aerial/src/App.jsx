@@ -2258,6 +2258,10 @@ function ClientPortal({ site, mode, onExitPreview, initialTab = "interactive" })
 /* ------------------------------------------------------------------ */
 // Demo-grade check only: there is no backend, so this can't be a real secret.
 const ADMIN_PASSCODE = "AMDG";
+// Links shown under the sign-in card for visitors who arrive without a code.
+// Update QUOTE_URL if the Wix contact page's address changes (it is currently /blank).
+const MARKETING_SITE_URL = "https://www.wisconsin-aerial.com";
+const QUOTE_URL = "https://www.wisconsin-aerial.com/blank";
 
 function AccessGate({ sites, supabaseMode, onAdminLogin, onClientAccess }) {
   const [mode, setMode] = useState("choose");
@@ -2426,6 +2430,15 @@ function AccessGate({ sites, supabaseMode, onAdminLogin, onClientAccess }) {
         <p className="font-mono text-[10px] text-center mt-6" style={{ color: C.faint }}>
           Client access codes are issued by your project pilot.
         </p>
+        <div className="flex items-center justify-center gap-3 mt-4 font-body text-xs">
+          <a href={MARKETING_SITE_URL} style={{ color: C.muted }} className="hover:underline">
+            Back to wisconsin-aerial.com
+          </a>
+          <span style={{ color: C.line }}>|</span>
+          <a href={QUOTE_URL} style={{ color: C.cyan }} className="hover:underline">
+            New client? Request a quote
+          </a>
+        </div>
         <BuildStamp className="text-center mt-2" />
       </div>
     </div>
