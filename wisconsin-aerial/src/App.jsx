@@ -7,7 +7,7 @@ import {
   Images, Compass, Clock, ChevronDown, Download, FileText,
   Lock, KeyRound, Settings, Trash2, Plus, Pencil, RefreshCw, ShieldAlert,
   Factory, Warehouse, TreePine, Eye, EyeOff, AlertCircle, UserCog,
-  Sparkles, Video, Image as ImageIcon, ScrollText, Mail
+  Sparkles, Video, Image as ImageIcon, ScrollText, Mail, FileUp, HardDrive
 } from "lucide-react";
 import { isSupabaseConfigured } from "./lib/supabaseClient";
 import * as db from "./lib/data";
@@ -15,6 +15,8 @@ import { signInOperator, signOutOperator, getOperatorSession, onOperatorAuthChan
 import { compareImages, makeWorkingCopy, thumbnailVector, thumbDistance } from "./lib/compare";
 import { readFileMeta } from "./lib/exif";
 import { matchSiteByGps, pairByGps, hasGps, formatDistance } from "./lib/geo";
+import { loadLocalSites, saveLocalSites, requestPersistentStorage } from "./lib/localStore";
+import { buildProjectFile, projectFileName, downloadJson, parseProjectFile, asCopy, PROJECT_FILE_EXT } from "./lib/projectFile";
 
 /* ------------------------------------------------------------------ */
 /*  Tokens                                                              */
@@ -149,7 +151,6 @@ const W = 480, H = 300;
 /*  only (no backend), so localStorage is the source of truth for       */
 /*  admin-edited project data and the current session.                  */
 /* ------------------------------------------------------------------ */
-const STORAGE_KEY_SITES = "wisconsin-aerial:sites";
 const STORAGE_KEY_SESSION = "wisconsin-aerial:session";
 const STORAGE_KEY_IMPORT_STATE = "wisconsin-aerial:cloud-import";
 
@@ -162,11 +163,22 @@ function setImportState(id, state) {
   try { localStorage.setItem(STORAGE_KEY_IMPORT_STATE, JSON.stringify({ ...loadImportState(), [id]: state })); } catch {}
 }
 
-function pendingLocalImports(cloudSites) {
+async function pendingLocalImports(cloudSites) {
   const cloudIds = new Set(cloudSites.map((s) => s.id));
   const state = loadImportState();
-  return (loadPersistedSites() || []).filter((s) =>
+  const local = (await loadLocalSites().catch(() => null)) || [];
+  return local.map(hydrateSite).filter((s) =>
     state[s.id] !== "done" && (!cloudIds.has(s.id) || state[s.id] === "started"));
+}
+
+// Plain-language message for a failed cloud call. A free Supabase project is
+// paused after a week without use, and then every call fails to connect.
+function friendlyCloudError(err, fallback) {
+  const msg = String(err?.message || err || "");
+  if (/failed to fetch|networkerror|load failed|network request failed/i.test(msg)) {
+    return "Couldn't reach cloud storage. If the free Supabase project was paused after a week without use, restore it from the Supabase dashboard and reload.";
+  }
+  return msg || fallback;
 }
 
 function defaultAccessCode(seed) {
@@ -285,35 +297,15 @@ async function changeBetweenFlights(prev, last) {
   return r.aligned ? r.percent : null;
 }
 
-// Same local-template approach as generateActivityNarrative, applied to a real-estate
-// listing instead of a construction flight: fabricates plausible, editable example
-// language for lot features / water-trail proximity / surrounding land use from the
-// aerial imagery. It is explicitly a draft — there is no parcel data source behind it,
-// so every output says so and needs a human to verify before it goes on MLS.
+// Fill-in-the-blanks starting point for an MLS description. It only fills in what
+// the project actually records (type and address); everything the photos would have
+// to show (lot features, nearby water or trails, surrounding land use) is left as a
+// bracketed blank for the pilot to write from what they saw, so nothing is invented.
 function generateMlsDescription(site) {
-  const rng = mulberry32(hashStr(site.id + "-mls"));
-  const pick = (arr) => arr[Math.floor(rng() * arr.length)];
-
-  const lotFeature = pick([
-    "a level, cleared building pad", "mature tree cover along the perimeter",
-    "gently sloped topography with natural drainage", "an open, sun-exposed lot",
-    "a partially wooded parcel with a cleared homesite", "a corner lot with generous frontage",
-  ]);
-  const proximity = pick([
-    "within walking distance of a nearby trail system", "a short drive from the closest public water access",
-    "near a local greenway or trail corridor", "close to a nearby pond or wetland buffer",
-    "convenient to nearby recreational water access", "a few minutes from a shoreline park",
-  ]);
-  const surrounding = pick([
-    "surrounded by established low-density residential development", "adjacent to open agricultural land",
-    "bordered by a mix of residential and light commercial use", "set within a quiet, mostly residential corridor",
-    "near a growing mixed-use corridor", "backing to a wooded, undeveloped buffer",
-  ]);
-
-  return `This ${(site.type || "property").toLowerCase()} at ${site.address || site.name} offers ${lotFeature}. `
-    + `The aerial survey shows the parcel is ${proximity}, with the surrounding area ${surrounding}. `
-    + `The aerial perspective highlights the lot's layout and context for prospective buyers. `
-    + `Draft only — confirm all boundary, access, and proximity details before publishing to MLS.`;
+  return `This ${(site.type || "property").toLowerCase()} at ${site.address || site.name} offers [describe the lot: `
+    + `clearing, tree cover, slope, frontage]. From the air, the parcel sits [describe nearby water, trails or parks, `
+    + `with distances you've checked], with the surrounding area [describe neighboring land use]. `
+    + `[Add anything else buyers should know.]`;
 }
 
 function hydrateSite(raw) {
@@ -325,28 +317,6 @@ function serializeSite(site) {
   return rest;
 }
 
-function loadPersistedSites() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_SITES);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed) || !parsed.length) return null;
-    return parsed.map(hydrateSite);
-  } catch {
-    return null;
-  }
-}
-
-// Returns false when the browser refused to save (usually storage full), so the
-// app can say so instead of silently losing the change on reload.
-function persistSites(sites) {
-  try {
-    localStorage.setItem(STORAGE_KEY_SITES, JSON.stringify(sites.map(serializeSite)));
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 function loadPersistedSession() {
   try {
@@ -359,7 +329,8 @@ function loadPersistedSession() {
 
 function persistSession(session) {
   try {
-    if (!session.role) localStorage.removeItem(STORAGE_KEY_SESSION);
+    // A client viewing a project file has nothing to come back to after a reload.
+    if (!session.role || session.fromFile) localStorage.removeItem(STORAGE_KEY_SESSION);
     else localStorage.setItem(STORAGE_KEY_SESSION, JSON.stringify(session));
   } catch {}
 }
@@ -967,7 +938,7 @@ function Dashboard({ sites, onOpen, onGoToAdmin }) {
 /* ------------------------------------------------------------------ */
 /*  Site detail                                                         */
 /* ------------------------------------------------------------------ */
-function ShareModal({ site, onClose, onPreview }) {
+function ShareModal({ site, cloudSync, onExport, onClose, onPreview }) {
   const [copied, setCopied] = useState(false);
 
   const copy = async () => {
@@ -987,11 +958,29 @@ function ShareModal({ site, onClose, onPreview }) {
           </div>
           <button onClick={onClose}><X size={16} color={C.faint} /></button>
         </div>
-        <p className="font-body text-sm mb-4" style={{ color: C.muted }}>
-          Anyone with this access code gets a read-only report for <span style={{ color: C.text }}>{site.name}</span> —
-          flight history, side-by-side captures, and change highlights. No sign-in, no access to other sites.
-        </p>
-        {site.clientAccessEnabled ? (
+        {cloudSync ? (
+          <p className="font-body text-sm mb-4" style={{ color: C.muted }}>
+            Anyone with this access code gets a read-only view of <span style={{ color: C.text }}>{site.name}</span> on any
+            device: flight history, side-by-side captures, and measured change. No account, and no access to your other projects.
+          </p>
+        ) : (
+          <div className="font-body text-sm mb-4 space-y-2" style={{ color: C.muted }}>
+            <p>
+              Cloud sync isn't set up, so an access code only opens <span style={{ color: C.text }}>{site.name}</span> in
+              this browser. It won't work on your client's device.
+            </p>
+            <p>
+              To share it for free, send your client the <strong>project file</strong>. They open the portal, choose
+              {" "}<strong>I have a project file</strong>, and pick it. You can also send the PDF report.
+            </p>
+            <button onClick={onExport}
+              className="btn-modern w-full py-2.5 rounded-lg font-body text-sm font-medium flex items-center justify-center gap-2"
+              style={{ background: C.panel2, color: C.cyan, border: `1px solid ${C.cyanDim}` }}>
+              <Download size={14} /> Export project file
+            </button>
+          </div>
+        )}
+        {!cloudSync ? null : site.clientAccessEnabled ? (
           <div className="flex items-center gap-2 rounded-lg px-3 py-2.5 mb-4" style={{ background: C.panel2, border: `1px solid ${C.line}` }}>
             <KeyRound size={13} color={C.faint} className="shrink-0" />
             <span className="font-mono text-sm tracking-widest flex-1" style={{ color: C.text }}>{site.accessCode}</span>
@@ -1056,7 +1045,7 @@ function WeekNoteRow({ site, week, onSave }) {
       <div className="flex items-center justify-between gap-2">
         <span className="font-mono text-xs" style={{ color: C.text }}>W{week.n} · {week.date}</span>
         <div className="flex items-center gap-2">
-          {note && !editing && <Badge tone={mode === "ai" ? "cyan" : "muted"}>{mode === "ai" ? "AI draft" : "Manual"}</Badge>}
+          {note && !editing && <Badge tone={mode === "ai" ? "cyan" : "muted"}>{mode === "ai" ? "Auto draft" : "Manual"}</Badge>}
           {!editing && (
             <button onClick={startEditing} className="font-mono text-[10px] uppercase tracking-widest" style={{ color: C.cyan }}>
               {note ? "Edit" : "Add narrative"}
@@ -1216,7 +1205,7 @@ function RealEstateBody({ site, onGoToIngest, onUpdateDescription }) {
           <h2 className="font-display text-base font-semibold" style={{ color: C.text }}>MLS description draft</h2>
         </div>
         <p className="font-body text-xs mb-3" style={{ color: C.muted }}>
-          Draft lot features, water/trail proximity, and surrounding land use from the aerial imagery — write it yourself or generate a starting draft.
+          Describe the lot features, nearby water or trails, and surrounding land use from what the photos show. Write it yourself or start from a fill-in template.
         </p>
         <div className="rounded-lg p-3" style={{ background: C.panel, border: `1px solid ${C.line}` }}>
           <div className="flex items-center justify-between gap-2">
@@ -1224,7 +1213,7 @@ function RealEstateBody({ site, onGoToIngest, onUpdateDescription }) {
             <div className="flex items-center gap-2">
               {listing.description && !editing && (
                 <Badge tone={listing.descriptionMode === "ai" ? "cyan" : "muted"}>
-                  {listing.descriptionMode === "ai" ? "AI draft" : "Manual"}
+                  {listing.descriptionMode === "ai" ? "Template" : "Manual"}
                 </Badge>
               )}
               {!editing && (
@@ -1243,7 +1232,7 @@ function RealEstateBody({ site, onGoToIngest, onUpdateDescription }) {
                 <button type="button" onClick={generate}
                   className="btn-modern flex items-center gap-1.5 px-3 py-1.5 rounded-md font-mono text-[10px]"
                   style={{ background: C.panel2, color: C.cyan, border: `1px solid ${C.line}` }}>
-                  <Sparkles size={12} /> Generate draft
+                  <Sparkles size={12} /> Start from template
                 </button>
                 <button type="button" onClick={save}
                   className="btn-modern px-3 py-1.5 rounded-md font-mono text-[10px] font-medium" style={{ background: C.cyan, color: C.onAccent }}>
@@ -1268,7 +1257,7 @@ function RealEstateBody({ site, onGoToIngest, onUpdateDescription }) {
   );
 }
 
-function SiteDetail({ site, onBack, onPreviewClient, onGoToIngest, onUpdateTrades, onUpdateNote, onAddMedia, onRemoveMedia, onUpdateListingDescription }) {
+function SiteDetail({ site, onBack, onPreviewClient, onGoToIngest, onUpdateTrades, onUpdateNote, onAddMedia, onRemoveMedia, onUpdateListingDescription, cloudSync, onExport }) {
   const weeks = site._weeks;
   const [selected, setSelected] = useState(() =>
     weeks.length >= 2 ? [weeks[weeks.length - 2].n, weeks[weeks.length - 1].n] : weeks.length === 1 ? [weeks[0].n] : []
@@ -1303,6 +1292,11 @@ function SiteDetail({ site, onBack, onPreviewClient, onGoToIngest, onUpdateTrade
             className="btn-modern flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-body text-xs font-medium"
             style={{ background: C.panel2, color: C.muted, border: `1px solid ${C.line}` }}>
             <FileText size={13} /> PDF report
+          </button>
+          <button onClick={() => onExport(site)}
+            className="btn-modern flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-body text-xs font-medium"
+            style={{ background: C.panel2, color: C.muted, border: `1px solid ${C.line}` }}>
+            <Download size={13} /> Export project file
           </button>
           <button onClick={() => setShowShare(true)}
             className="btn-modern flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-body text-xs font-medium"
@@ -1384,7 +1378,8 @@ function SiteDetail({ site, onBack, onPreviewClient, onGoToIngest, onUpdateTrade
       )}
 
       {showShare && (
-        <ShareModal site={site} onClose={() => setShowShare(false)}
+        <ShareModal site={site} cloudSync={cloudSync} onExport={() => { setShowShare(false); onExport(site); }}
+          onClose={() => setShowShare(false)}
           onPreview={() => { setShowShare(false); onPreviewClient(site.id); }} />
       )}
     </div>
@@ -2553,7 +2548,7 @@ const ADMIN_PASSCODE = "AMDG";
 const MARKETING_SITE_URL = "https://www.wisconsin-aerial.com";
 const QUOTE_URL = "https://www.wisconsin-aerial.com/blank";
 
-function AccessGate({ sites, supabaseMode, onAdminLogin, onClientAccess }) {
+function AccessGate({ sites, supabaseMode, onAdminLogin, onClientAccess, onOpenProjectFile }) {
   const [mode, setMode] = useState("choose");
   const [passcode, setPasscode] = useState("");
   const [email, setEmail] = useState("");
@@ -2581,11 +2576,28 @@ function AccessGate({ sites, supabaseMode, onAdminLogin, onClientAccess }) {
     }
   };
 
+  const openFile = async (file) => {
+    if (!file) return;
+    setBusy(true); setError(null);
+    try {
+      onOpenProjectFile(await parseProjectFile(file));
+    } catch (err) {
+      setError(err.message || "Couldn't open that file.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const submitClient = async (e) => {
     e.preventDefault();
     if (!supabaseMode) {
       const match = sites.find((s) => s.accessCode.toLowerCase() === code.trim().toLowerCase());
-      if (!match) { setError("That access code doesn't match any project."); return; }
+      if (!match) {
+        setError(sites.length
+          ? "That access code doesn't match any project."
+          : "Access codes only work on the device where the project was made. Ask your pilot for the project file and choose \"I have a project file\".");
+        return;
+      }
       if (!match.clientAccessEnabled) { setError("Client access for this project has been disabled by the site administrator."); return; }
       onClientAccess(match.id, match, code.trim());
       return;
@@ -2596,7 +2608,10 @@ function AccessGate({ sites, supabaseMode, onAdminLogin, onClientAccess }) {
       if (!match) { setError("That access code doesn't match any project, or client access has been disabled."); return; }
       onClientAccess(match.id, match, code.trim());
     } catch (err) {
-      setError(err.message || "Couldn't look up that project.");
+      const msg = String(err?.message || "");
+      setError(/failed to fetch|networkerror|load failed/i.test(msg)
+        ? "The project server isn't responding right now. Try again later, or ask your pilot for a project file."
+        : msg || "Couldn't look up that project.");
     } finally {
       setBusy(false);
     }
@@ -2632,6 +2647,21 @@ function AccessGate({ sites, supabaseMode, onAdminLogin, onClientAccess }) {
               style={{ background: C.panel2, border: `1px solid ${C.line}`, color: C.text }}>
               <KeyRound size={16} color={C.cyan} /> I have a client access code
             </button>
+            <label className="btn-modern w-full flex items-center gap-3 px-4 py-3 rounded-xl font-body text-sm cursor-pointer"
+              style={{ background: C.panel2, border: `1px solid ${C.line}`, color: C.text }}>
+              {busy ? <Loader2 size={16} color={C.cyan} className="animate-spin" /> : <FileUp size={16} color={C.cyan} />}
+              {busy ? "Opening project file…" : "I have a project file"}
+              <input type="file" accept={`${PROJECT_FILE_EXT},.json,application/json`} className="hidden"
+                onChange={(e) => { openFile(e.target.files[0]); e.target.value = ""; }} />
+            </label>
+            {error && (
+              <div className="flex items-start gap-1.5 font-body text-xs" style={{ color: C.orange }}>
+                <AlertCircle size={13} className="shrink-0 mt-0.5" /> {error}
+              </div>
+            )}
+            <p className="font-body text-[11px] leading-relaxed pt-1" style={{ color: C.faint }}>
+              A project file opens only in this browser tab. Nothing in it is uploaded.
+            </p>
           </div>
         )}
 
@@ -2718,7 +2748,7 @@ function AccessGate({ sites, supabaseMode, onAdminLogin, onClientAccess }) {
         )}
 
         <p className="font-mono text-[10px] text-center mt-6" style={{ color: C.faint }}>
-          Client access codes are issued by your project pilot.
+          Access codes and project files come from your project pilot.
         </p>
         <div className="flex items-center justify-center gap-3 mt-4 font-body text-xs">
           <a href={MARKETING_SITE_URL} style={{ color: C.muted }} className="hover:underline">
@@ -2934,7 +2964,7 @@ function ProjectForm({ mode, initial, onCancel, onSave, onDelete }) {
   );
 }
 
-function AdminControls({ sites, onCreate, onUpdate, onDelete }) {
+function AdminControls({ sites, onCreate, onUpdate, onDelete, onImport }) {
   const [editing, setEditing] = useState(null); // null | "new" | site id
   const editingSite = editing && editing !== "new" ? sites.find((s) => s.id === editing) : null;
 
@@ -2950,11 +2980,19 @@ function AdminControls({ sites, onCreate, onUpdate, onDelete }) {
             Set up, configure, and edit projects, and manage the access code each client needs to view their site.
           </p>
         </div>
-        <button onClick={() => setEditing("new")}
-          className="btn-modern flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg font-body text-sm font-medium shrink-0"
-          style={{ background: C.cyan, color: C.onAccent, boxShadow: "0 8px 24px -8px rgba(28,100,214,0.4)" }}>
-          <Plus size={15} /> New project
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <label className="btn-modern flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg font-body text-sm font-medium cursor-pointer"
+            style={{ background: C.panel2, color: C.cyan, border: `1px solid ${C.line}` }}>
+            <FileUp size={15} /> Import project file
+            <input type="file" accept={`${PROJECT_FILE_EXT},.json,application/json`} className="hidden"
+              onChange={(e) => { onImport(e.target.files[0]); e.target.value = ""; }} />
+          </label>
+          <button onClick={() => setEditing("new")}
+            className="btn-modern flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg font-body text-sm font-medium"
+            style={{ background: C.cyan, color: C.onAccent, boxShadow: "0 8px 24px -8px rgba(28,100,214,0.4)" }}>
+            <Plus size={15} /> New project
+          </button>
+        </div>
       </div>
 
       <div className="space-y-3">
@@ -3008,7 +3046,7 @@ function AdminControls({ sites, onCreate, onUpdate, onDelete }) {
 /* ------------------------------------------------------------------ */
 export default function App() {
   const supabaseMode = isSupabaseConfigured();
-  const [sites, setSites] = useState(() => (supabaseMode ? [] : (loadPersistedSites() ?? [])));
+  const [sites, setSites] = useState([]);
   const [session, setSession] = useState(() => loadPersistedSession());
   const [view, setView] = useState("dashboard");
   const [activeSiteId, setActiveSiteId] = useState(null);
@@ -3016,17 +3054,33 @@ export default function App() {
   const [clientSiteData, setClientSiteData] = useState(null);
   const [authReady, setAuthReady] = useState(!supabaseMode);
   const [clientLoading, setClientLoading] = useState(false);
-  const [sitesLoading, setSitesLoading] = useState(supabaseMode);
+  const [sitesLoading, setSitesLoading] = useState(true);
+  const [notice, setNotice] = useState(null);
+  const localLoaded = useRef(false);
   const [dataError, setDataError] = useState(null);
   const [localOnlySites, setLocalOnlySites] = useState([]);
   const [importing, setImporting] = useState(false);
 
-  // Local (no-Supabase) persistence — unchanged from the original build. Once
-  // Supabase is configured it becomes the source of truth and this is skipped.
+  // Browser-only saving (no cloud sync): projects live in this browser's IndexedDB.
+  // Once Supabase is configured it becomes the source of truth and this is skipped.
   useEffect(() => {
-    if (!supabaseMode && !persistSites(sites)) {
-      setDataError("This browser's storage is full, so the latest change isn't saved and will be lost on reload. Turn on cloud sync (see supabase/README.md) to store flights online.");
-    }
+    if (supabaseMode) return;
+    let cancelled = false;
+    requestPersistentStorage();
+    loadLocalSites()
+      .then((raw) => { if (!cancelled) setSites((raw || []).map(hydrateSite)); })
+      .catch(() => { if (!cancelled) setDataError("Couldn't open this browser's saved projects."); })
+      .finally(() => { if (!cancelled) { localLoaded.current = true; setSitesLoading(false); } });
+    return () => { cancelled = true; };
+  }, [supabaseMode]);
+  useEffect(() => {
+    if (supabaseMode || !localLoaded.current) return;
+    const t = setTimeout(() => {
+      saveLocalSites(sites.map(serializeSite)).catch(() => {
+        setDataError("This browser refused to save the latest change (its storage may be full), so it will be lost on reload. Export the project file to keep a copy.");
+      });
+    }, 500);
+    return () => clearTimeout(t);
   }, [sites, supabaseMode]);
   useEffect(() => { persistSession(session); }, [session]);
 
@@ -3056,7 +3110,7 @@ export default function App() {
     setSitesLoading(true);
     db.fetchOperatorSites()
       .then((rows) => { if (!cancelled) setSites(rows.map(hydrateSite)); })
-      .catch((err) => { if (!cancelled) setDataError(err.message || "Couldn't load projects."); })
+      .catch((err) => { if (!cancelled) setDataError(friendlyCloudError(err, "Couldn't load projects.")); })
       .finally(() => { if (!cancelled) setSitesLoading(false); });
     return () => { cancelled = true; };
   }, [supabaseMode, session.role]);
@@ -3065,7 +3119,7 @@ export default function App() {
   // access code (not any secret token) is kept in this browser's session record
   // so the same SECURITY DEFINER lookup used at sign-in can run again.
   useEffect(() => {
-    if (!supabaseMode || session.role !== "client" || !session.accessCode || clientSiteData) return;
+    if (!supabaseMode || session.role !== "client" || !session.accessCode || session.fromFile || clientSiteData) return;
     let cancelled = false;
     setClientLoading(true);
     db.getSiteByAccessCode(session.accessCode)
@@ -3080,7 +3134,9 @@ export default function App() {
   // instead of silently disappearing from view.
   useEffect(() => {
     if (!supabaseMode || session.role !== "admin" || sitesLoading) return;
-    setLocalOnlySites(pendingLocalImports(sites));
+    let cancelled = false;
+    pendingLocalImports(sites).then((list) => { if (!cancelled) setLocalOnlySites(list); });
+    return () => { cancelled = true; };
   }, [supabaseMode, session.role, sitesLoading]);
 
   const importLocalProjects = async () => {
@@ -3103,7 +3159,7 @@ export default function App() {
       setDataError(`Upload stopped partway: ${err.message || err}. Anything already uploaded is safe; click Upload again to finish.`);
     } finally {
       try { cloudSites = (await db.fetchOperatorSites()).map(hydrateSite); setSites(cloudSites); } catch {}
-      setLocalOnlySites(pendingLocalImports(cloudSites));
+      setLocalOnlySites(await pendingLocalImports(cloudSites));
       setImporting(false);
     }
   };
@@ -3201,18 +3257,79 @@ export default function App() {
     if (supabaseMode) db.deleteSite(id).catch((err) => setDataError(err.message));
   };
 
+  // Saves one project, photos included, as a file on this device.
+  const exportProject = async (site) => {
+    setNotice(`Preparing ${site.name}'s project file…`);
+    try {
+      const file = await buildProjectFile(site, (i, n) => {
+        if (n) setNotice(`Preparing ${site.name}'s project file… flight ${Math.min(i + 1, n)} of ${n}`);
+      });
+      const bytes = downloadJson(file, projectFileName(site));
+      setNotice(`Saved ${projectFileName(site)} (${(bytes / 1e6).toFixed(1)} MB) to your downloads.`);
+    } catch (err) {
+      setNotice(null);
+      setDataError(friendlyCloudError(err, "Couldn't make the project file."));
+    }
+  };
+
+  // Adds a project from a file. On this device a project with the same id can be
+  // replaced (moving the newer copy over); otherwise it comes in as a copy.
+  const importProject = async (file) => {
+    if (!file) return;
+    setDataError(null);
+    let imported;
+    try {
+      imported = await parseProjectFile(file);
+    } catch (err) {
+      setDataError(err.message);
+      return;
+    }
+    const { exportedAt, ...raw } = imported;
+    const existing = sites.find((s) => s.id === raw.id);
+    const ids = sites.map((s) => s.id);
+    let project = raw;
+    let replace = false;
+    if (existing) {
+      const when = exportedAt ? ` saved ${new Date(exportedAt).toLocaleString()}` : "";
+      replace = !supabaseMode && window.confirm(
+        `You already have "${existing.name}" here. Replace it with the copy in this file${when}?\n\nChoose Cancel to keep both.`);
+      if (!replace) project = asCopy(raw, uniqueId(raw.id, ids), generateAccessCode(raw.id));
+    }
+    if (supabaseMode && sites.some((s) => s.accessCode === project.accessCode)) {
+      project = { ...project, accessCode: generateAccessCode(project.id) };
+    }
+    const hydrated = hydrateSite(project);
+    if (!supabaseMode) {
+      setSites((prev) => (replace ? prev.map((s) => (s.id === project.id ? hydrated : s)) : [...prev, hydrated]));
+      setNotice(`${replace ? "Replaced" : "Added"} ${project.name}.`);
+      return;
+    }
+    setNotice(`Uploading ${project.name}…`);
+    try {
+      const { _weeks, ...siteRow } = project;
+      await db.createSite(siteRow);
+      for (const w of renumberWeeksByDate(_weeks || [])) await db.addFlight(project.id, w);
+      setSites((await db.fetchOperatorSites()).map(hydrateSite));
+      setNotice(`Added ${project.name}.`);
+    } catch (err) {
+      setNotice(null);
+      setDataError(friendlyCloudError(err, "Couldn't upload that project."));
+    }
+  };
+
   const activeSite = sites.find((s) => s.id === activeSiteId);
 
   const clientSite = session.role === "client"
-    ? (supabaseMode ? clientSiteData : sites.find((s) => s.id === session.siteId))
+    ? (session.fromFile || supabaseMode ? clientSiteData : sites.find((s) => s.id === session.siteId))
     : null;
-  const clientAccessValid = !!(clientSite && clientSite.clientAccessEnabled);
+  // A project file is the pilot's own hand-off, so it opens whatever its saved setting.
+  const clientAccessValid = !!(clientSite && (session.fromFile || clientSite.clientAccessEnabled));
 
   useEffect(() => {
     if (session.role === "client" && clientSite && !clientAccessValid) setSession({ role: null, siteId: null });
   }, [session.role, clientSite, clientAccessValid]);
 
-  if (!authReady || clientLoading) {
+  if (!authReady || clientLoading || (!supabaseMode && sitesLoading)) {
     return (
       <div className="min-h-screen flex items-center justify-center font-body" style={{ background: C.bg }}>
         <Loader2 className="animate-spin" size={22} color={C.cyan} />
@@ -3227,6 +3344,10 @@ export default function App() {
         onClientAccess={(id, siteData, accessCode) => {
           if (siteData) setClientSiteData(hydrateSite(siteData));
           setSession({ role: "client", siteId: id, accessCode });
+        }}
+        onOpenProjectFile={(siteData) => {
+          setClientSiteData(hydrateSite(siteData));
+          setSession({ role: "client", siteId: siteData.id, fromFile: true });
         }} />
     );
   }
@@ -3311,8 +3432,9 @@ export default function App() {
             style={{ background: "#FFF7E6", border: "1px solid #F2C46D", color: "#7A5300" }}>
             <AlertCircle size={14} className="shrink-0 mt-0.5" />
             <span>
-              <strong>Saved on this device only.</strong> Projects here won't appear on your other devices, and client
-              access codes only work in this browser, until cloud sync is set up.
+              <strong>Saved in this browser only.</strong> Projects here won't appear on your other devices, and access
+              codes only work in this browser. To move a project or share it with a client, use <strong>Export project file</strong> on
+              the project and <strong>Import project file</strong> in Admin controls.
             </span>
           </div>
         )}
@@ -3332,6 +3454,14 @@ export default function App() {
             </button>
           </div>
         )}
+        {notice && (
+          <div className="fade-in-up mb-4 flex items-center gap-2 px-3.5 py-2.5 rounded-xl font-body text-xs"
+            style={{ background: C.panel2, border: `1px solid ${C.cyanDim}`, color: C.text }}>
+            <HardDrive size={14} color={C.cyan} />
+            <span className="flex-1">{notice}</span>
+            <button onClick={() => setNotice(null)} className="font-mono text-[10px] uppercase tracking-widest" style={{ color: C.faint }}>Dismiss</button>
+          </div>
+        )}
         {dataError && (
           <div className="fade-in-up mb-4 flex items-center gap-2 px-3.5 py-2.5 rounded-xl font-body text-xs"
             style={{ background: "#FFF1EC", border: `1px solid ${C.orange}`, color: C.orange }}>
@@ -3345,7 +3475,8 @@ export default function App() {
           <SiteDetail site={activeSite} onBack={() => setView("dashboard")} onPreviewClient={previewClient}
             onGoToIngest={() => setView("ingest")} onUpdateTrades={updateWeekTrades}
             onUpdateNote={updateWeekNote} onAddMedia={addWeekMedia} onRemoveMedia={removeWeekMedia}
-            onUpdateListingDescription={updateListingDescription} />
+            onUpdateListingDescription={updateListingDescription}
+            cloudSync={supabaseMode} onExport={exportProject} />
         )}
         {view === "ingest" && (
           <ReceivingEngine sites={sites} onIngested={handleIngested} onIngestedListing={handleIngestedListing}
@@ -3353,7 +3484,8 @@ export default function App() {
         )}
         {view === "quick" && <QuickCompare />}
         {view === "admin" && (
-          <AdminControls sites={sites} onCreate={createProject} onUpdate={updateProject} onDelete={deleteProject} />
+          <AdminControls sites={sites} onCreate={createProject} onUpdate={updateProject} onDelete={deleteProject}
+            onImport={importProject} />
         )}
         <BuildStamp className="md:hidden mt-10 text-center" />
       </main>

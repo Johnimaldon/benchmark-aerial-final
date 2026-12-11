@@ -90,6 +90,19 @@ machine):
    codes, so codes you've already given clients keep working, now from any
    device.
 
+## Free plan limits to know about
+
+Supabase's free plan (checked Dec 2026 on supabase.com/pricing) is enough for
+this portal, with three limits that matter here:
+
+- **1 GB of file storage.** Photos are stored at web size, about 0.5 to 1 MB
+  each, so that's roughly 1,000 to 2,000 photos across all projects. Export a
+  finished project's file and delete it from the portal to free space.
+- **5 GB of downloads a month**, which covers clients opening projects.
+- **A free project is paused after a week with no use.** While it's paused,
+  sign-in and access codes stop working and the portal says it can't reach
+  cloud storage. Restore it from the Supabase dashboard; nothing is lost.
+
 ## What changes once this is on
 
 - "Admin sign-in" becomes an email + password form (your Supabase user).
