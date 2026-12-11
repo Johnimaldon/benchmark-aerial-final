@@ -76,3 +76,19 @@ Self-checks for this code run in plain Node, with no install:
 ```bash
 node scripts/test-processing.mjs
 ```
+
+## Using the portal without cloud sync
+
+Until cloud sync is set up (see `supabase/README.md`), everything is free and
+stays in the browser you use:
+
+- Projects are saved in that browser's own storage (IndexedDB), which holds
+  far more than the old 5 MB limit. The portal asks the browser to keep it.
+- **Export project file** on a project saves it, with every photo, as one
+  `.waproject.json` file. **Import project file** in Admin controls loads it on
+  another device. Importing a project you already have offers to replace it.
+- To share with a client, send them the project file. They open the portal,
+  choose **I have a project file**, and see the same read-only view a code
+  would give them. The file is only read in their browser tab; nothing uploads.
+- Access codes only work in the browser where the project was made, and the
+  portal says so wherever a code is shown.
