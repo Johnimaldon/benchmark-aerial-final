@@ -45,3 +45,34 @@ wisconsin-aerial/
     ├── index.css          # Tailwind directives
     └── App.jsx            # Main application component
 ```
+
+## How photo processing works
+
+Everything runs in the browser; there's no processing server.
+
+- **Project matching:** the receiving engine reads the GPS position, capture time,
+  height above takeoff and gimbal heading that the DJI Air 3S writes into each JPEG
+  (`src/lib/exif.js`). The batch is matched to the project whose map pin is closest,
+  if it's within the project's radius (`src/lib/geo.js`). No GPS or no nearby pin
+  means you pick the project yourself.
+- **Web-size copies:** each photo is kept as a 2048 px JPEG (about 0.5 MB instead of
+  the 10 to 20 MB original). Orthomosaics and panoramas attached to a flight are kept
+  at up to 4096 px.
+- **Alignment:** each new photo is paired with the photo taken from the same spot on
+  the previous flight (GPS and heading), then lined up on matching features: Harris
+  corners, rotation-aware binary descriptors, and a RANSAC homography
+  (`src/lib/align.js`). If the two can't be lined up reliably, the app says so and
+  gives no change figure.
+- **Change detection:** after alignment, exposure is matched and the share of the
+  shared ground that looks different is measured (`src/lib/change.js`). Shadows,
+  vehicles and lighting can count as change; it is not a survey measurement.
+- **Orthomosaics:** the app does not stitch photos into an orthomosaic. Export one
+  from your mapping software as JPG or PNG and attach it to the flight; the Ortho
+  tab then lines up and compares two flights' orthomosaics the same way. Browsers
+  can't display GeoTIFF, so GeoTIFF isn't accepted yet.
+
+Self-checks for this code run in plain Node, with no install:
+
+```bash
+node scripts/test-processing.mjs
+```

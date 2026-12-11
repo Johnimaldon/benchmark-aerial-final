@@ -12,6 +12,9 @@ import {
 import { isSupabaseConfigured } from "./lib/supabaseClient";
 import * as db from "./lib/data";
 import { signInOperator, signOutOperator, getOperatorSession, onOperatorAuthChange } from "./lib/auth";
+import { compareImages, makeWorkingCopy, thumbnailVector, thumbDistance } from "./lib/compare";
+import { readFileMeta } from "./lib/exif";
+import { matchSiteByGps, pairByGps, hasGps, formatDistance } from "./lib/geo";
 
 /* ------------------------------------------------------------------ */
 /*  Tokens                                                              */
@@ -238,13 +241,48 @@ function generateActivityNarrative(site, week) {
   ]);
   const activity = trades
     ? `active ${trades.toLowerCase()} work across the site`
-    : `stable site conditions with no specific trade activity logged for this flight`;
-  const closer = pick([
-    "Imagery is aligned to the prior capture for accurate week-over-week comparison.",
-    "This capture is registered against the previous flight to support precise progress tracking.",
-    "Findings are cross-referenced against the prior week's capture for documentation continuity.",
-  ]);
-  return `${opener} ${activity}. ${closer}`;
+    : `the site with no trade activity logged for this flight`;
+  // Only states what the processing actually did for this flight (see
+  // flightAnalysisSummary), never a blanket claim that imagery was aligned.
+  const a = flightAnalysisSummary(week);
+  let closer = "";
+  if (a && a.alignedCount > 0) {
+    closer = ` ${a.alignedCount} of ${a.total} photos were lined up with matching photos from the previous flight` +
+      (a.medianPercent !== null ? `, and about ${a.medianPercent.toFixed(1)}% of the ground they share looks different.` : ".");
+  } else if (a && a.total > 0) {
+    closer = " These photos couldn't be lined up with the previous flight's photos, so no change figure is given for this flight.";
+  }
+  return `${opener} ${activity}.${closer}`;
+}
+
+// What the receiving engine measured when this flight came in: how many of its
+// photos were lined up with a photo from the flight before it, and the median share
+// of shared ground that changed. Returns null for flights processed before this
+// existed, or when there was no earlier flight to compare against.
+function flightAnalysisSummary(week) {
+  const photos = (week.photos || []).filter((p) => p.compare);
+  if (!photos.length) return null;
+  const aligned = photos.filter((p) => p.compare.aligned && Number.isFinite(p.compare.percent));
+  const sorted = aligned.map((p) => p.compare.percent).sort((x, y) => x - y);
+  return {
+    total: photos.length,
+    alignedCount: aligned.length,
+    medianPercent: sorted.length ? sorted[Math.floor(sorted.length / 2)] : null,
+    comparedToFlightId: photos[0].compare.flightId,
+  };
+}
+
+// Latest change figure for a pair of consecutive flights: uses what was measured at
+// ingest when it was measured against this same earlier flight; otherwise lines up
+// the two flights' first matching photos now. Resolves to null when they can't be
+// lined up (no figure is better than a wrong one).
+async function changeBetweenFlights(prev, last) {
+  const a = flightAnalysisSummary(last);
+  if (a && prev.id && a.comparedToFlightId === prev.id) return a.medianPercent;
+  const pairs = await pairWeekPhotos(prev, last);
+  if (!pairs.length) return null;
+  const r = await compareImages(pairs[0].a.dataUrl, pairs[0].b.dataUrl);
+  return r.aligned ? r.percent : null;
 }
 
 // Same local-template approach as generateActivityNarrative, applied to a real-estate
@@ -299,10 +337,15 @@ function loadPersistedSites() {
   }
 }
 
+// Returns false when the browser refused to save (usually storage full), so the
+// app can say so instead of silently losing the change on reload.
 function persistSites(sites) {
   try {
     localStorage.setItem(STORAGE_KEY_SITES, JSON.stringify(sites.map(serializeSite)));
-  } catch {}
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function loadPersistedSession() {
@@ -357,28 +400,55 @@ function loadImageToCanvas(dataUrl) {
   });
 }
 
+function loadImageEl(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = src;
+  });
+}
+
 function sceneCanvas(weekEntry) {
   return loadImageToCanvas(weekEntry.dataUrl);
 }
 
-function diffCanvases(canvasA, canvasB) {
-  const a = canvasA.getContext("2d").getImageData(0, 0, W, H).data;
-  const b = canvasB.getContext("2d").getImageData(0, 0, W, H).data;
-  const mask = document.createElement("canvas");
-  mask.width = W; mask.height = H;
-  const mctx = mask.getContext("2d");
-  const out = mctx.createImageData(W, H);
-  let changed = 0;
-  for (let i = 0; i < a.length; i += 4) {
-    const dist = Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
-    if (dist > 70) {
-      changed++;
-      out.data[i] = 255; out.data[i + 1] = 93; out.data[i + 2] = 46;
-      out.data[i + 3] = Math.min(255, 130 + dist * 0.3);
-    }
+// The photos a flight has to compare with: its full batch when it has one, else
+// its single hero image (flights added before multi-photo batches).
+function comparablePhotos(week) {
+  if (week.photos && week.photos.length) return week.photos.filter((p) => p.dataUrl);
+  return week.dataUrl ? [{ id: `${week.id || week.n}-hero`, dataUrl: week.dataUrl }] : [];
+}
+
+// Pairs each photo of the earlier flight with the photo of the later flight taken
+// from the same spot. Uses GPS (and gimbal heading) when both flights have it; for
+// photos without GPS, falls back to the closest-looking photo on small thumbnails.
+async function pairWeekPhotos(weekA, weekB) {
+  const pa = comparablePhotos(weekA), pb = comparablePhotos(weekB);
+  if (!pa.length || !pb.length) return [];
+  if (pa.some(hasGps) && pb.some(hasGps)) {
+    const gps = pairByGps(pa, pb);
+    if (gps.length) return gps.map((m) => ({ a: pa[m.a], b: pb[m.b], how: "gps", distanceM: m.distanceM }));
   }
-  mctx.putImageData(out, 0, 0);
-  return { maskUrl: mask.toDataURL(), percent: (changed / (W * H)) * 100 };
+  if (pa.length * pb.length > 400) {
+    return pa.slice(0, pb.length).map((a, i) => ({ a, b: pb[i], how: "order" }));
+  }
+  const [ta, tb] = await Promise.all([
+    Promise.all(pa.map((p) => thumbnailVector(p.dataUrl))),
+    Promise.all(pb.map((p) => thumbnailVector(p.dataUrl))),
+  ]);
+  const cands = [];
+  for (let i = 0; i < pa.length; i++) {
+    for (let j = 0; j < pb.length; j++) cands.push({ i, j, d: thumbDistance(ta[i], tb[j]) });
+  }
+  cands.sort((x, y) => x.d - y.d);
+  const usedA = new Set(), usedB = new Set(), out = [];
+  for (const c of cands) {
+    if (usedA.has(c.i) || usedB.has(c.j)) continue;
+    usedA.add(c.i); usedB.add(c.j);
+    out.push({ a: pa[c.i], b: pb[c.j], how: "look", order: c.i });
+  }
+  return out.sort((x, y) => x.order - y.order);
 }
 
 /* ------------------------------------------------------------------ */
@@ -482,7 +552,7 @@ function FlightLogStrip({ weeks, selected, onToggle }) {
 /* ------------------------------------------------------------------ */
 /*  Slider compare                                                      */
 /* ------------------------------------------------------------------ */
-function SliderCompare({ before, after, labelBefore, labelAfter }) {
+function SliderCompare({ before, after, labelBefore, labelAfter, aspect = `${W}/${H}` }) {
   const ref = useRef(null);
   const [pct, setPct] = useState(50);
   const dragging = useRef(false);
@@ -513,7 +583,7 @@ function SliderCompare({ before, after, labelBefore, labelAfter }) {
   return (
     <div className="select-none">
       <div ref={ref} className="relative w-full rounded-lg overflow-hidden cursor-ew-resize"
-        style={{ aspectRatio: `${W}/${H}`, border: `1px solid ${C.line}` }}
+        style={{ aspectRatio: aspect, border: `1px solid ${C.line}` }}
         onMouseDown={(e) => { dragging.current = true; move(e.clientX); }}
         onTouchStart={(e) => { dragging.current = true; move(e.touches[0].clientX); }}>
         <img src={after} alt="after" className="absolute inset-0 w-full h-full object-cover" draggable={false} />
@@ -536,72 +606,64 @@ function SliderCompare({ before, after, labelBefore, labelAfter }) {
 /* ------------------------------------------------------------------ */
 /*  Compare workspace (slider / side-by-side / highlight)               */
 /* ------------------------------------------------------------------ */
-// Auto-matches each photo in weekA to its most visually similar counterpart in weekB
-// (nearest-neighbor on real pixel-difference distance, greedy — no ML feature matching,
-// just the same diffCanvases metric already used for the change-detection %), so a
-// multi-photo flight gets compared vantage-point to vantage-point rather than
-// arbitrarily first-photo to first-photo.
-async function matchWeekPhotoPairs(weekA, weekB) {
-  const photosA = weekA.photos && weekA.photos.length ? weekA.photos : [{ id: "a0", dataUrl: weekA.dataUrl }];
-  const photosB = weekB.photos && weekB.photos.length ? weekB.photos : [{ id: "b0", dataUrl: weekB.dataUrl }];
-  const [canvasesA, canvasesB] = await Promise.all([
-    Promise.all(photosA.map((p) => loadImageToCanvas(p.dataUrl))),
-    Promise.all(photosB.map((p) => loadImageToCanvas(p.dataUrl))),
-  ]);
-  const usedB = new Set();
-  const pairs = [];
-  for (let i = 0; i < canvasesA.length; i++) {
-    let bestIndex = -1, bestDiff = null;
-    for (let j = 0; j < canvasesB.length; j++) {
-      if (usedB.has(j)) continue;
-      const d = diffCanvases(canvasesA[i], canvasesB[j]);
-      if (!bestDiff || d.percent < bestDiff.percent) { bestDiff = d; bestIndex = j; }
-    }
-    if (bestIndex !== -1) {
-      usedB.add(bestIndex);
-      pairs.push({
-        aUrl: canvasesA[i].toDataURL(),
-        bUrl: canvasesB[bestIndex].toDataURL(),
-        percent: bestDiff.percent,
-        maskUrl: bestDiff.maskUrl,
-      });
-    }
-  }
-  return pairs;
-}
-
-function CompareWorkspace({ weekA, weekB }) {
-  const [pairs, setPairs] = useState([]);
+// Shows one pair of captures at a time, lined up (see lib/compare.js), with the
+// share of shared ground that changed. kind "still" pairs the two flights' photos
+// by where they were taken; kind "ortho" compares their attached orthomosaics.
+// Each pair is only processed when it's opened.
+function CompareWorkspace({ weekA, weekB, kind = "still" }) {
+  const [pairs, setPairs] = useState(null);
   const [pairIndex, setPairIndex] = useState(0);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState(null);
   const [mode, setMode] = useState("slider");
   const [opacity, setOpacity] = useState(85);
-  const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
+    setPairs(null); setResult(null); setPairIndex(0); setError(null);
     (async () => {
-      const matched = await matchWeekPhotoPairs(weekA, weekB);
-      if (cancelled) return;
-      setPairs(matched);
-      setPairIndex(0);
-      setLoading(false);
-    })();
+      let p;
+      if (kind === "ortho") {
+        const oa = orthoImages(weekA), ob = orthoImages(weekB);
+        p = oa.length && ob.length ? [{ a: { id: oa[0].id, dataUrl: oa[0].url }, b: { id: ob[0].id, dataUrl: ob[0].url }, how: "ortho" }] : [];
+      } else {
+        p = await pairWeekPhotos(weekA, weekB);
+      }
+      if (!cancelled) setPairs(p);
+    })().catch((e) => { if (!cancelled) setError(e.message); });
     return () => { cancelled = true; };
-  }, [weekA, weekB]);
+  }, [weekA, weekB, kind]);
 
-  if (loading || !pairs.length) {
-    return (
-      <div className="rounded-xl flex items-center justify-center gap-2 font-mono text-xs"
-        style={{ background: C.panel, border: `1px solid ${C.line}`, aspectRatio: `${W}/${H}`, color: C.muted }}>
-        <Loader2 size={14} className="animate-spin" /> Matching captures…
-      </div>
-    );
+  const current = pairs && pairs.length ? pairs[Math.min(pairIndex, pairs.length - 1)] : null;
+
+  useEffect(() => {
+    if (!current) return;
+    let cancelled = false;
+    setResult(null); setError(null);
+    compareImages(current.a.dataUrl, current.b.dataUrl)
+      .then((r) => { if (!cancelled) setResult(r); })
+      .catch((e) => { if (!cancelled) setError(e.message); });
+    return () => { cancelled = true; };
+  }, [current]);
+
+  const box = (children) => (
+    <div className="rounded-xl flex items-center justify-center gap-2 font-mono text-xs p-6 text-center"
+      style={{ background: C.panel, border: `1px solid ${C.line}`, aspectRatio: `${W}/${H}`, color: C.muted }}>
+      {children}
+    </div>
+  );
+
+  if (error) return box(<><AlertCircle size={14} color={C.orange} /> {error}</>);
+  if (!pairs) return box(<><Loader2 size={14} className="animate-spin" /> Matching photos between the two flights…</>);
+  if (!pairs.length) {
+    return box(kind === "ortho"
+      ? "Both flights need an orthomosaic attached to compare them."
+      : "No photos in these two flights were taken from the same spot.");
   }
 
-  const current = pairs[Math.min(pairIndex, pairs.length - 1)];
   const labelA = `W${weekA.n} · ${weekA.date}`;
   const labelB = `W${weekB.n} · ${weekB.date}`;
+  const aspect = result ? `${result.width}/${result.height}` : `${W}/${H}`;
 
   return (
     <div className="fade-in-up rounded-xl p-4" style={{ background: C.panel, border: `1px solid ${C.line}` }}>
@@ -613,7 +675,7 @@ function CompareWorkspace({ weekA, weekB }) {
           {pairs.map((p, i) => (
             <button key={i} onClick={() => setPairIndex(i)} className="btn-modern shrink-0 rounded-md overflow-hidden"
               style={{ border: i === pairIndex ? `2px solid ${C.cyan}` : `1px solid ${C.line}` }}>
-              <img src={p.bUrl} className="w-14 h-9 object-cover block" />
+              <img src={p.b.dataUrl} className="w-14 h-9 object-cover block" />
             </button>
           ))}
         </div>
@@ -637,47 +699,88 @@ function CompareWorkspace({ weekA, weekB }) {
             </button>
           ))}
         </div>
-        <div className="flex items-center gap-2 font-mono text-[11px]" style={{ color: C.muted }}>
-          <TrendingUp size={13} color={C.orange} />
-          <span style={{ color: C.orange, fontWeight: 600 }}>{current.percent.toFixed(1)}%</span>
-          surface area changed
-        </div>
+        <ChangeFigure result={result} />
       </div>
 
-      {mode === "slider" && (
-        <SliderCompare before={current.aUrl} after={current.bUrl} labelBefore={labelA} labelAfter={labelB} />
-      )}
+      {!result ? box(<><Loader2 size={14} className="animate-spin" /> Lining up the two captures…</>) : (
+        <>
+          {mode === "slider" && (
+            <SliderCompare before={result.aUrl} after={result.bUrl} labelBefore={labelA} labelAfter={labelB} aspect={aspect} />
+          )}
 
-      {mode === "side" && (
-        <div className="grid grid-cols-2 gap-3">
-          <div>
-            <img src={current.aUrl} className="w-full rounded-lg" style={{ border: `1px solid ${C.line}` }} />
-            <div className="mt-2"><Badge>{labelA}</Badge></div>
-          </div>
-          <div>
-            <img src={current.bUrl} className="w-full rounded-lg" style={{ border: `1px solid ${C.line}` }} />
-            <div className="mt-2"><Badge tone="cyan">{labelB}</Badge></div>
-          </div>
-        </div>
-      )}
+          {mode === "side" && (
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <img src={result.aUrl} className="w-full rounded-lg" style={{ border: `1px solid ${C.line}` }} />
+                <div className="mt-2"><Badge>{labelA}</Badge></div>
+              </div>
+              <div>
+                <img src={result.bUrl} className="w-full rounded-lg" style={{ border: `1px solid ${C.line}` }} />
+                <div className="mt-2"><Badge tone="cyan">{labelB}</Badge></div>
+              </div>
+            </div>
+          )}
 
-      {mode === "highlight" && (
-        <div>
-          <div className="relative w-full rounded-lg overflow-hidden" style={{ border: `1px solid ${C.line}` }}>
-            <img src={current.bUrl} className="w-full block" />
-            <img src={current.maskUrl} className="absolute inset-0 w-full h-full" style={{ opacity: opacity / 100 }} />
-            <div className="absolute top-2 right-2"><Badge tone="overlayOrange">Changed area</Badge></div>
-          </div>
-          <div className="flex items-center gap-3 mt-3">
-            <span className="font-mono text-[10px]" style={{ color: C.faint }}>OVERLAY</span>
-            <input type="range" min="0" max="100" value={opacity}
-              onChange={(e) => setOpacity(+e.target.value)} className="flex-1 accent-blue-600" />
-            <span className="font-mono text-[10px] w-8 text-right" style={{ color: C.muted }}>{opacity}%</span>
-          </div>
-        </div>
+          {mode === "highlight" && (
+            result.maskUrl ? (
+              <div>
+                <div className="relative w-full rounded-lg overflow-hidden" style={{ border: `1px solid ${C.line}` }}>
+                  <img src={result.bUrl} className="w-full block" />
+                  <img src={result.maskUrl} className="absolute inset-0 w-full h-full" style={{ opacity: opacity / 100 }} />
+                  <div className="absolute top-2 right-2"><Badge tone="overlayOrange">Changed area</Badge></div>
+                </div>
+                <div className="flex items-center gap-3 mt-3">
+                  <span className="font-mono text-[10px]" style={{ color: C.faint }}>OVERLAY</span>
+                  <input type="range" min="0" max="100" value={opacity}
+                    onChange={(e) => setOpacity(+e.target.value)} className="flex-1 accent-blue-600" />
+                  <span className="font-mono text-[10px] w-8 text-right" style={{ color: C.muted }}>{opacity}%</span>
+                </div>
+              </div>
+            ) : box("No change highlight: these two captures couldn't be lined up.")
+          )}
+
+          <CompareFootnote result={result} pair={current} />
+        </>
       )}
     </div>
   );
+}
+
+function ChangeFigure({ result, compact = false }) {
+  if (!result) {
+    return (
+      <div className="flex items-center gap-2 font-mono text-[11px]" style={{ color: C.faint }}>
+        <Loader2 size={13} className="animate-spin" /> Measuring change…
+      </div>
+    );
+  }
+  if (!result.aligned || result.percent === null) {
+    return (
+      <div className="flex items-center gap-2 font-mono text-[11px]" style={{ color: C.muted }}>
+        <AlertCircle size={13} color={C.faint} /> Not lined up, no change figure
+      </div>
+    );
+  }
+  return (
+    <div className="flex items-center gap-2 font-mono text-[11px]" style={{ color: C.muted }}>
+      <TrendingUp size={13} color={C.orange} />
+      <span style={{ color: C.orange, fontWeight: 600 }}>{result.percent.toFixed(1)}%</span>
+      {compact ? "changed" : "of the shared ground changed"}
+    </div>
+  );
+}
+
+function CompareFootnote({ result, pair }) {
+  if (!result) return null;
+  let text;
+  if (result.aligned && result.percent !== null) {
+    text = `Lined up from ${result.inlierCount} matching points` +
+      (pair && pair.how === "gps" && Number.isFinite(pair.distanceM) ? `; photos taken ${Math.round(pair.distanceM)} m apart` : "") +
+      `. The two captures share ${Math.round(result.overlap * 100)}% of this frame. Shadows, vehicles and lighting can also count as change.`;
+  } else {
+    text = `${result.reason || "These two captures couldn't be lined up."} The images are shown side by side for viewing only.`;
+  }
+  return <p className="font-mono text-[10px] mt-3" style={{ color: C.faint }}>{text}</p>;
 }
 
 function MediaTypeGallery({ type, weekA, weekB }) {
@@ -704,7 +807,7 @@ function MediaTypeGallery({ type, weekA, weekB }) {
         ) : (
           <div className="rounded-lg p-8 text-center font-mono text-xs flex items-center justify-center"
             style={{ background: C.panel2, color: C.faint, border: `1px dashed ${C.line}`, aspectRatio: `${W}/${H}` }}>
-            No {label.toLowerCase()} for this week
+            {type === "ortho" ? "No orthomosaic attached to this flight" : `No ${label.toLowerCase()} for this week`}
           </div>
         )}
       </div>
@@ -740,7 +843,9 @@ function MediaWorkspace({ site, weekA, weekB }) {
       </div>
       {tab === "still"
         ? <CompareWorkspace weekA={weekA} weekB={weekB} />
-        : <MediaTypeGallery type={tab} weekA={weekA} weekB={weekB} />}
+        : tab === "ortho" && weekA.n !== weekB.n && orthoImages(weekA).length && orthoImages(weekB).length
+          ? <CompareWorkspace weekA={weekA} weekB={weekB} kind="ortho" />
+          : <MediaTypeGallery type={tab} weekA={weekA} weekB={weekB} />}
     </div>
   );
 }
@@ -759,16 +864,19 @@ function SiteCard({ site, onOpen, index = 0 }) {
 
   useEffect(() => {
     if (isRealEstate || !last) return;
+    let cancelled = false;
     setThumb(null);
     setPct(null);
     (async () => {
       const cb = await sceneCanvas(last);
+      if (cancelled) return;
       setThumb(cb.toDataURL());
       if (prev) {
-        const ca = await sceneCanvas(prev);
-        setPct(diffCanvases(ca, cb).percent);
+        const p = await changeBetweenFlights(prev, last).catch(() => null);
+        if (!cancelled) setPct(p);
       }
     })();
+    return () => { cancelled = true; };
   }, [site]);
 
   const Icon = site.icon;
@@ -985,13 +1093,34 @@ function WeekNoteRow({ site, week, onSave }) {
 
 function WeekMediaRow({ week, onAddMedia, onRemoveMedia }) {
   const [type, setType] = useState("panorama");
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState(null);
   const media = week.media || [];
 
-  const handleFile = (file) => {
+  const handleFile = async (file) => {
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => onAddMedia(week.n, { id: `${week.n}-${Date.now()}`, type, url: reader.result, name: file.name });
-    reader.readAsDataURL(file);
+    setNote(null);
+    if (/\.tiff?$/i.test(file.name) || file.type === "image/tiff") {
+      setNote("Browsers can't display GeoTIFF files. Export the orthomosaic as JPG or PNG from your mapping software and attach that.");
+      return;
+    }
+    if (file.type.startsWith("video/")) {
+      const reader = new FileReader();
+      reader.onload = () => onAddMedia(week.n, { id: `${week.n}-${Date.now()}`, type, url: reader.result, name: file.name });
+      reader.readAsDataURL(file);
+      return;
+    }
+    // Stills, panoramas and orthomosaics are kept as a resized JPEG (orthos and panos
+    // up to 4096 px on the long side) so they can be saved and compared.
+    setBusy(true);
+    try {
+      const copy = await makeWorkingCopy(file, 4096, 0.85);
+      onAddMedia(week.n, { id: `${week.n}-${Date.now()}`, type, url: copy.dataUrl, name: file.name, width: copy.width, height: copy.height });
+    } catch (e) {
+      setNote(e.message || "Couldn't read that image.");
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -1005,8 +1134,8 @@ function WeekMediaRow({ week, onAddMedia, onRemoveMedia }) {
           </select>
           <label className="btn-modern flex items-center gap-1 px-2 py-1 rounded-md font-mono text-[10px] cursor-pointer"
             style={{ background: C.panel2, border: `1px solid ${C.line}`, color: C.cyan }}>
-            <Plus size={11} /> Add
-            <input type="file" accept="image/*,video/*" className="hidden"
+            {busy ? <Loader2 size={11} className="animate-spin" /> : <Plus size={11} />} Add
+            <input type="file" accept="image/*,video/*,.tif,.tiff" className="hidden"
               onChange={(e) => { handleFile(e.target.files[0]); e.target.value = ""; }} />
           </label>
         </div>
@@ -1033,6 +1162,7 @@ function WeekMediaRow({ week, onAddMedia, onRemoveMedia }) {
       ) : (
         <span className="font-mono text-[11px]" style={{ color: C.faint }}>No panorama, video, or ortho attachments yet</span>
       )}
+      {note && <div className="font-mono text-[10.5px] mt-2" style={{ color: C.orange }}>{note}</div>}
     </div>
   );
 }
@@ -1262,24 +1392,6 @@ function SiteDetail({ site, onBack, onPreviewClient, onGoToIngest, onUpdateTrade
 /* ------------------------------------------------------------------ */
 /*  Receiving engine — batch ingest from DJI Air 3S                     */
 /* ------------------------------------------------------------------ */
-const PIPELINE_STEPS_CONSTRUCTION = [
-  { label: "Receiving imagery from DJI Air 3S", icon: Satellite },
-  { label: "Extracting GPS + EXIF flight metadata", icon: Compass },
-  { label: "Matching flight path to project boundary", icon: MapPin },
-  { label: "Stitching orthomosaic composite", icon: Layers },
-  { label: "Aligning to the prior capture", icon: SlidersHorizontal },
-  { label: "Running change-detection analysis", icon: TrendingUp },
-];
-
-const PIPELINE_STEPS_REAL_ESTATE = [
-  { label: "Receiving imagery from DJI Air 3S", icon: Satellite },
-  { label: "Extracting GPS + EXIF flight metadata", icon: Compass },
-  { label: "Matching flight path to parcel boundary", icon: MapPin },
-  { label: "Stitching orthomosaic composite", icon: Layers },
-  { label: "Analyzing lot features and surroundings", icon: TreePine },
-  { label: "Drafting MLS description", icon: ScrollText },
-];
-
 const TRADE_CATEGORIES = [
   {
     category: "Sitework and earthwork",
@@ -1389,112 +1501,233 @@ const MEDIA_TABS = [
 ];
 const EXTRA_MEDIA_TYPES = MEDIA_TABS.filter((t) => t.id !== "still");
 
-// The ortho tab reuses each week's primary capture (the pipeline already frames it as
-// "stitching orthomosaic composite"), plus any standalone ortho exports an admin attaches.
+// Attachments of one type for a flight. The Ortho tab shows only orthomosaics that
+// were actually attached (exported from mapping software); the app doesn't stitch
+// one itself.
 function mediaForWeek(week, type) {
-  const extra = (week.media || []).filter((m) => m.type === type);
-  if (type === "ortho" && week.dataUrl) {
-    return [{ id: `ortho-primary-${week.n}`, type: "ortho", url: week.dataUrl, name: "Orthomosaic composite" }, ...extra];
-  }
-  return extra;
+  return (week.media || []).filter((m) => m.type === type);
 }
 
-function metersToDeg(m) { return m / 111111; }
+function orthoImages(week) {
+  return mediaForWeek(week, "ortho").filter((m) => m.url && !m.url.startsWith("data:video"));
+}
 
-function buildReceivedFile(file, index, seedBase) {
-  const rng = mulberry32(hashStr(seedBase + "-" + file.name + "-" + index));
-  return {
-    id: seedBase + "-" + index,
-    file,
-    name: file.name,
-    dataUrl: null,
-    alt: Math.round(260 + rng() * 40),
-    dLat: (rng() - 0.5) * metersToDeg(120),
-    dLon: (rng() - 0.5) * metersToDeg(120),
-    t: index * 3,
-  };
+// The latest flight on this project captured on or before the given date: the one a
+// new batch is compared against.
+function priorFlight(site, captureDateIso) {
+  const t = new Date(`${captureDateIso}T00:00:00`).getTime();
+  const earlier = (site?._weeks || []).filter((w) => weekSortTime(w) <= t);
+  return earlier.length ? earlier[earlier.length - 1] : null;
+}
+
+const STEP_STATE = { pending: "pending", active: "active", done: "done", skipped: "skipped" };
+
+function StepRow({ step }) {
+  const Icon = step.icon;
+  const lit = step.state === "done" || step.state === "active";
+  return (
+    <div className="flex items-start gap-3">
+      <div className="pt-0.5">
+        {step.state === "done" ? <CheckCircle2 size={16} color={C.ok} /> :
+          step.state === "active" ? <Loader2 size={16} className="animate-spin" color={C.cyan} /> :
+          step.state === "skipped" ? <Circle size={16} color={C.line} /> :
+          <Circle size={16} color={C.faint} />}
+      </div>
+      <Icon size={13} color={lit ? C.muted : C.faint} className="mt-1" />
+      <div>
+        <div className="font-body text-sm" style={{ color: lit ? C.text : C.faint }}>{step.label}</div>
+        {step.detail && <div className="font-mono text-[10.5px] mt-0.5" style={{ color: C.faint }}>{step.detail}</div>}
+      </div>
+    </div>
+  );
 }
 
 function ReceivingEngine({ sites, onIngested, onIngestedListing, onOpenSite, onGoToAdmin }) {
-  const [received, setReceived] = useState([]); // {id,file,name,dataUrl,alt,dLat,dLon,t}
+  // received: { id, file, name, preview, meta }  (preview = small object URL thumbnail)
+  const [received, setReceived] = useState([]);
+  const [reading, setReading] = useState(false);
   const [dragOver, setDragOver] = useState(false);
-  const [detectedId, setDetectedId] = useState(null);
+  const [gpsMatch, setGpsMatch] = useState(null); // result of matchSiteByGps
   const [siteId, setSiteId] = useState(null);
-  const [confidence, setConfidence] = useState(null);
-  const [stage, setStage] = useState(-1);
+  const [steps, setSteps] = useState(null);       // null until "Process batch"
+  const [processed, setProcessed] = useState(null); // { photos, summary }
+  const [running, setRunning] = useState(false);
   const [tradesOnSite, setTradesOnSite] = useState([]);
   const [captureDate, setCaptureDate] = useState(() => new Date().toISOString().slice(0, 10));
-  const timerRef = useRef(null);
+  const cancelRef = useRef(false);
   const todayIso = new Date().toISOString().slice(0, 10);
 
-  const site = sites.find((s) => s.id === (siteId || detectedId));
+  const site = sites.find((s) => s.id === siteId);
   const isRealEstate = site?.mode === "realEstate";
-  const pipelineSteps = isRealEstate ? PIPELINE_STEPS_REAL_ESTATE : PIPELINE_STEPS_CONSTRUCTION;
+  const withGps = received.filter((r) => hasGps(r.meta)).length;
 
-  const handleFiles = (fileList) => {
+  const receivedRef = useRef(received);
+  receivedRef.current = received;
+  useEffect(() => () => {
+    cancelRef.current = true;
+    receivedRef.current.forEach((r) => r.preview && URL.revokeObjectURL(r.preview));
+  }, []);
+
+  const handleFiles = async (fileList) => {
     if (!sites.length) return;
-    const files = Array.from(fileList).filter((f) => f.type.startsWith("image/"));
+    const all = Array.from(fileList);
+    const files = all.filter((f) => /^image\/(jpeg|png|webp)$/.test(f.type));
     if (!files.length) return;
-    const seedBase = "batch-" + Date.now();
-    const entries = files.map((f, i) => buildReceivedFile(f, i, seedBase));
-    entries.forEach((e) => {
-      const reader = new FileReader();
-      reader.onload = () => setReceived((prev) => prev.map((p) => (p.id === e.id ? { ...p, dataUrl: reader.result } : p)));
-      reader.readAsDataURL(e.file);
-    });
-    setReceived((prev) => [...prev, ...entries]);
+    setReading(true);
+    const seed = Date.now();
+    const entries = await Promise.all(files.map(async (file, i) => ({
+      id: `batch-${seed}-${i}`,
+      file,
+      name: file.name,
+      preview: URL.createObjectURL(file),
+      meta: await readFileMeta(file),
+    })));
+    const next = [...received, ...entries];
+    setReceived(next);
+    setReading(false);
 
-    // "detect" the project by hashing filenames against known sites
-    const h = Math.abs(hashStr(files.map((f) => f.name).join("|") || seedBase));
-    const idx = h % sites.length;
-    const rng = mulberry32(h);
-    setDetectedId(sites[idx].id);
-    setSiteId(sites[idx].id);
-    setConfidence(Math.round(91 + rng() * 8));
-    setStage(-1);
+    const match = matchSiteByGps(next.map((r) => r.meta), sites);
+    setGpsMatch(match);
+    setSiteId(match.matched ? match.best.site.id : null);
+    const dates = next.map((r) => r.meta.takenAt).filter(Boolean).sort();
+    if (dates.length) setCaptureDate(dates[0].slice(0, 10));
+    setSteps(null); setProcessed(null);
   };
 
   const clearBatch = () => {
-    setReceived([]); setDetectedId(null); setSiteId(null); setConfidence(null); setStage(-1);
+    received.forEach((r) => r.preview && URL.revokeObjectURL(r.preview));
+    setReceived([]); setGpsMatch(null); setSiteId(null); setSteps(null); setProcessed(null);
     setTradesOnSite([]); setCaptureDate(new Date().toISOString().slice(0, 10));
   };
 
-  const begin = () => {
-    setStage(0);
-    let s = 0;
-    timerRef.current = setInterval(() => {
-      s += 1;
-      setStage(s);
-      if (s >= pipelineSteps.length) clearInterval(timerRef.current);
-    }, 650);
+  const setStep = (i, patch) => setSteps((prev) => prev.map((s, k) => (k === i ? { ...s, ...patch } : s)));
+
+  // Runs the real work, one step at a time, and reports what each step found.
+  const begin = async () => {
+    if (!site) return;
+    cancelRef.current = false;
+    setRunning(true);
+    const prior = isRealEstate ? null : priorFlight(site, captureDate);
+    const total = received.length;
+    const plan = [
+      { key: "meta", label: "Read GPS and camera data from each photo", icon: Compass,
+        state: STEP_STATE.done, detail: `${withGps} of ${total} photos have GPS` },
+      { key: "match", label: isRealEstate ? "Match the batch to the listing" : "Match the batch to the project", icon: MapPin,
+        state: STEP_STATE.done,
+        detail: gpsMatch?.matched && gpsMatch.best.site.id === site.id
+          ? `Photos centred ${formatDistance(gpsMatch.best.distanceM)} from the ${site.name} map pin`
+          : `Assigned by hand to ${site.name}` },
+      { key: "copies", label: "Make web-size copies", icon: Images, state: STEP_STATE.pending, detail: null },
+    ];
+    if (!isRealEstate) {
+      plan.push({ key: "align", label: prior ? `Line up with matching photos from W${prior.n} (${prior.date})` : "Line up with the previous flight",
+        icon: SlidersHorizontal, state: STEP_STATE.pending, detail: null });
+      plan.push({ key: "change", label: "Measure what changed", icon: TrendingUp, state: STEP_STATE.pending, detail: null });
+    }
+    setSteps(plan);
+
+    // Web-size copies (2048 px). These are what the app keeps and shows.
+    const copiesIdx = 2;
+    setStep(copiesIdx, { state: STEP_STATE.active, detail: `0 of ${total}` });
+    const photos = [];
+    for (let i = 0; i < total; i++) {
+      if (cancelRef.current) return;
+      const r = received[i];
+      let copy;
+      try { copy = await makeWorkingCopy(r.file); }
+      catch { continue; }
+      const m = r.meta || {};
+      photos.push({
+        id: `${site.id}-${isRealEstate ? "listing" : "cap"}-${Date.now()}-${i}`,
+        dataUrl: copy.dataUrl,
+        name: r.name,
+        ...(hasGps(m) ? { lat: m.lat, lon: m.lon } : {}),
+        ...(Number.isFinite(m.altitude) ? { altitude: m.altitude } : {}),
+        ...(Number.isFinite(m.relAltitude) ? { relAltitude: m.relAltitude } : {}),
+        ...(Number.isFinite(m.gimbalYaw) ? { gimbalYaw: m.gimbalYaw } : {}),
+        ...(Number.isFinite(m.gimbalPitch) ? { gimbalPitch: m.gimbalPitch } : {}),
+        ...(m.takenAt ? { takenAt: m.takenAt } : {}),
+      });
+      setStep(copiesIdx, { detail: `${i + 1} of ${total}` });
+    }
+    const skippedCopies = total - photos.length;
+    setStep(copiesIdx, { state: STEP_STATE.done, detail: `${photos.length} photos ready` + (skippedCopies ? `, ${skippedCopies} couldn't be read` : "") });
+
+    let summary = null;
+    if (!isRealEstate) {
+      const alignIdx = 3, changeIdx = 4;
+      if (!prior) {
+        setStep(alignIdx, { state: STEP_STATE.skipped, detail: "No earlier flight on this project to compare with" });
+        setStep(changeIdx, { state: STEP_STATE.skipped, detail: "This flight becomes the baseline" });
+      } else {
+        setStep(alignIdx, { state: STEP_STATE.active, detail: "Pairing photos taken from the same spot…" });
+        const pairs = await pairWeekPhotos(prior, { photos });
+        const how = pairs[0]?.how;
+        let alignedCount = 0;
+        for (let k = 0; k < pairs.length; k++) {
+          if (cancelRef.current) return;
+          setStep(alignIdx, { detail: `${k} of ${pairs.length} pairs lined up so far` });
+          const { a, b } = pairs[k];
+          let r = null;
+          try { r = await compareImages(a.dataUrl, b.dataUrl); } catch { r = null; }
+          const target = photos.find((p) => p.id === b.id);
+          if (target) {
+            target.compare = {
+              flightId: prior.id || null,
+              photoId: a.id,
+              aligned: !!(r && r.aligned),
+              percent: r && r.aligned && Number.isFinite(r.percent) ? Math.round(r.percent * 10) / 10 : null,
+              overlap: r && r.aligned && Number.isFinite(r.overlap) ? Math.round(r.overlap * 100) / 100 : null,
+              inliers: r ? r.inlierCount : 0,
+            };
+          }
+          if (r && r.aligned) alignedCount++;
+        }
+        const unpaired = photos.length - pairs.length;
+        setStep(alignIdx, {
+          state: STEP_STATE.done,
+          detail: pairs.length
+            ? `${alignedCount} of ${pairs.length} pairs lined up` +
+              (how === "gps" ? " (paired by GPS)" : how === "look" ? " (paired by appearance, no GPS)" : "") +
+              (unpaired > 0 ? `; ${unpaired} photos had no match in W${prior.n}` : "")
+            : `None of these photos were taken from the same spot as W${prior.n}'s`,
+        });
+        summary = flightAnalysisSummary({ photos });
+        setStep(changeIdx, {
+          state: summary && summary.medianPercent !== null ? STEP_STATE.done : STEP_STATE.skipped,
+          detail: summary && summary.medianPercent !== null
+            ? `Median ${summary.medianPercent.toFixed(1)}% of shared ground changed across ${summary.alignedCount} lined-up pairs`
+            : "No change figure: nothing could be lined up",
+        });
+      }
+    }
+    setProcessed({ photos, summary, prior });
+    setRunning(false);
   };
 
-  useEffect(() => () => clearInterval(timerRef.current), []);
-
-  const done = stage >= pipelineSteps.length;
-  const hero = received[0];
-
   const finish = () => {
+    if (!processed || !processed.photos.length) return;
     const displayDate = formatShortDate(new Date(`${captureDate}T00:00:00`));
     if (isRealEstate) {
-      const photos = received.map((r, i) => ({ id: `${site.id}-listing-${Date.now()}-${i}`, dataUrl: r.dataUrl }));
-      onIngestedListing(site.id, { photos, capturedDate: displayDate });
+      onIngestedListing(site.id, { photos: processed.photos, capturedDate: displayDate });
     } else {
-      const photos = received.map((r, i) => ({ id: `${site.id}-cap-${Date.now()}-${i}`, dataUrl: r.dataUrl }));
       onIngested(site.id, {
         id: generateFlightId(site.id),
         n: 0, // recomputed from capturedAt by renumberWeeksByDate in App()
         date: displayDate,
         capturedAt: captureDate,
         real: true,
-        dataUrl: hero.dataUrl,
-        sourceCount: received.length,
+        dataUrl: processed.photos[0].dataUrl,
+        sourceCount: processed.photos.length,
         trades: tradesOnSite,
-        photos,
+        photos: processed.photos,
       });
     }
+    clearBatch();
     onOpenSite(site.id);
   };
+
+  const done = !!processed && !running;
 
   return (
     <div>
@@ -1504,8 +1737,9 @@ function ReceivingEngine({ sites, onIngested, onIngestedListing, onOpenSite, onG
           <h1 className="font-display text-2xl font-semibold" style={{ color: C.text }}>Receiving engine</h1>
         </div>
         <p className="font-body text-sm" style={{ color: C.muted }}>
-          Drop the full image batch straight off the Air 3S SD card. The engine reads flight metadata, matches it to a
-          project, stitches a composite, and runs change detection automatically.
+          Drop the photos from the Air 3S SD card. The engine reads each photo's GPS to find the project, keeps
+          web-size copies, lines each photo up with the one taken from the same spot on the previous flight, and
+          measures what changed. Orthomosaics from your mapping software can be attached to a flight on its project page.
         </p>
       </div>
 
@@ -1529,14 +1763,14 @@ function ReceivingEngine({ sites, onIngested, onIngestedListing, onOpenSite, onG
           className="rounded-xl p-10 flex flex-col items-center justify-center text-center gap-3 transition-colors"
           style={{ background: C.panel, border: `2px dashed ${dragOver ? C.cyan : C.line}` }}>
           <div className="w-14 h-14 rounded-full flex items-center justify-center" style={{ background: C.panel2 }}>
-            <Plane size={22} color={C.cyan} />
+            {reading ? <Loader2 size={22} className="animate-spin" color={C.cyan} /> : <Plane size={22} color={C.cyan} />}
           </div>
-          <div className="font-body text-sm" style={{ color: C.text }}>Drop a batch of flight images here</div>
-          <div className="font-mono text-[11px]" style={{ color: C.faint }}>JPEG · any number of files · Air 3S gimbal camera</div>
+          <div className="font-body text-sm" style={{ color: C.text }}>{reading ? "Reading photo data…" : "Drop a batch of flight photos here"}</div>
+          <div className="font-mono text-[11px]" style={{ color: C.faint }}>JPEG straight from the drone keeps its GPS · any number of files</div>
           <label className="btn-modern mt-2 px-4 py-2 rounded-lg font-body text-xs cursor-pointer flex items-center gap-2"
             style={{ background: C.panel2, color: C.cyan, border: `1px solid ${C.cyanDim}` }}>
             <ImagePlus size={13} /> Choose files
-            <input type="file" accept="image/*" multiple className="hidden" onChange={(e) => handleFiles(e.target.files)} />
+            <input type="file" accept="image/jpeg,image/png,image/webp" multiple className="hidden" onChange={(e) => handleFiles(e.target.files)} />
           </label>
         </div>
       )}
@@ -1547,9 +1781,11 @@ function ReceivingEngine({ sites, onIngested, onIngestedListing, onOpenSite, onG
             style={{ background: C.panel, border: `1px solid ${C.line}` }}>
             <div className="flex items-center gap-2">
               <Images size={15} color={C.cyan} />
-              <span className="font-body text-sm" style={{ color: C.text }}>{received.length} images received</span>
+              <span className="font-body text-sm" style={{ color: C.text }}>
+                {received.length} photos received · {withGps} with GPS
+              </span>
             </div>
-            {stage === -1 && (
+            {!steps && (
               <button onClick={clearBatch} className="font-mono text-[10px] uppercase tracking-wide" style={{ color: C.faint }}>
                 Clear batch
               </button>
@@ -1558,34 +1794,59 @@ function ReceivingEngine({ sites, onIngested, onIngestedListing, onOpenSite, onG
 
           <div className="rounded-xl p-4 mb-4 overflow-x-auto" style={{ background: C.panel, border: `1px solid ${C.line}` }}>
             <div className="flex gap-3">
-              {received.map((r, i) => (
+              {received.map((r) => (
                 <div key={r.id} className="shrink-0 w-28 rounded-lg overflow-hidden" style={{ border: `1px solid ${C.line}`, background: C.panel2 }}>
                   <div className="w-full" style={{ aspectRatio: "4/3" }}>
-                    {r.dataUrl ? <img src={r.dataUrl} className="w-full h-full object-cover" /> :
-                      <div className="w-full h-full flex items-center justify-center"><Loader2 size={12} className="animate-spin" color={C.faint} /></div>}
+                    <img src={r.preview} className="w-full h-full object-cover" loading="lazy" />
                   </div>
                   <div className="p-1.5 font-mono text-[8.5px] leading-tight" style={{ color: C.faint }}>
-                    <div>{(site?.lat + r.dLat).toFixed(4)}, {(site?.lon + r.dLon).toFixed(4)}</div>
-                    <div>{r.alt} ft AGL · t+{r.t}s</div>
+                    {hasGps(r.meta) ? (
+                      <>
+                        <div>{r.meta.lat.toFixed(5)}, {r.meta.lon.toFixed(5)}</div>
+                        <div>
+                          {Number.isFinite(r.meta.relAltitude) ? `${Math.round(r.meta.relAltitude * 3.28084)} ft above takeoff` : "Height unknown"}
+                        </div>
+                      </>
+                    ) : (
+                      <div>No GPS in this file</div>
+                    )}
                   </div>
                 </div>
               ))}
             </div>
           </div>
 
-          {stage === -1 && (
+          {!steps && (
             <div className="fade-in-up rounded-xl p-5 mb-4" style={{ background: C.panel, border: `1px solid ${C.line}` }}>
-              <div className="flex items-center gap-2 mb-3">
-                <ShieldCheck size={14} color={C.ok} />
-                <span className="font-body text-sm" style={{ color: C.text }}>
-                  Detected project: <span style={{ color: C.cyan, fontWeight: 600 }}>{sites.find((s) => s.id === detectedId)?.name}</span>
-                </span>
-                <Badge tone="ok">{confidence}% confidence</Badge>
+              <div className="flex items-center gap-2 mb-3 flex-wrap">
+                {gpsMatch?.matched ? (
+                  <>
+                    <ShieldCheck size={14} color={C.ok} />
+                    <span className="font-body text-sm" style={{ color: C.text }}>
+                      Matched by GPS: <span style={{ color: C.cyan, fontWeight: 600 }}>{gpsMatch.best.site.name}</span>
+                    </span>
+                    <Badge tone="ok">{formatDistance(gpsMatch.best.distanceM)} from map pin</Badge>
+                  </>
+                ) : (
+                  <>
+                    <AlertCircle size={14} color={C.orange} />
+                    <span className="font-body text-sm" style={{ color: C.text }}>
+                      {!gpsMatch?.centre
+                        ? "These files have no GPS data, so pick the project below."
+                        : gpsMatch.best
+                          ? `No project pin near these photos (closest is ${gpsMatch.best.site.name}, ${formatDistance(gpsMatch.best.distanceM)} away). Pick the project below.`
+                          : "No project has a map pin to match against yet. Pick the project below, and add a pin in Admin controls."}
+                    </span>
+                  </>
+                )}
               </div>
-              <label className="font-mono text-[10px] uppercase tracking-widest" style={{ color: C.faint }}>Not this project? Assign manually</label>
-              <select value={siteId || ""} onChange={(e) => setSiteId(e.target.value)}
+              <label className="font-mono text-[10px] uppercase tracking-widest" style={{ color: C.faint }}>
+                {gpsMatch?.matched ? "Not this project? Assign manually" : "Project"}
+              </label>
+              <select value={siteId || ""} onChange={(e) => setSiteId(e.target.value || null)}
                 className="w-full mt-1.5 rounded-lg px-3 py-2 font-body text-sm outline-none"
                 style={{ background: C.panel2, color: C.text, border: `1px solid ${C.line}` }}>
+                <option value="">Choose a project…</option>
                 {sites.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
               </select>
               <label className="font-mono text-[10px] uppercase tracking-widest block mt-3" style={{ color: C.faint }}>Capture date</label>
@@ -1594,41 +1855,41 @@ function ReceivingEngine({ sites, onIngested, onIngestedListing, onOpenSite, onG
                 className="w-full mt-1.5 rounded-lg px-3 py-2 font-body text-sm outline-none"
                 style={{ background: C.panel2, color: C.text, border: `1px solid ${C.line}` }} />
               <div className="font-mono text-[10px] mt-1.5" style={{ color: C.faint }}>
-                Defaults to today — set an earlier date to backfill a past flight into its correct place in the history.
+                {received.some((r) => r.meta.takenAt)
+                  ? "Taken from the photos' own capture time. Change it only if the drone's clock was wrong."
+                  : "These files don't carry a capture time, so this defaults to today. Set the real flight date to keep the history in order."}
               </div>
-              <button onClick={begin} className="btn-modern w-full mt-4 py-3 rounded-lg font-body text-sm font-medium flex items-center justify-center gap-2"
-                style={{ background: C.cyan, color: C.onAccent, boxShadow: "0 8px 24px -8px rgba(28,100,214,0.4)" }}>
+              <button onClick={begin} disabled={!site}
+                className="btn-modern w-full mt-4 py-3 rounded-lg font-body text-sm font-medium flex items-center justify-center gap-2"
+                style={{ background: site ? C.cyan : C.line, color: C.onAccent, boxShadow: site ? "0 8px 24px -8px rgba(28,100,214,0.4)" : "none", cursor: site ? "pointer" : "not-allowed" }}>
                 <Upload size={15} /> Process batch
               </button>
             </div>
           )}
 
-          {stage >= 0 && (
+          {steps && (
             <div className="fade-in-up rounded-xl p-5" style={{ background: C.panel, border: `1px solid ${C.line}` }}>
               <div className="space-y-3">
-                {pipelineSteps.map((step, i) => {
-                  const isDone = i < stage, isActive = i === stage && !done;
-                  const Icon = step.icon;
-                  return (
-                    <div key={step.label} className="flex items-center gap-3">
-                      {isDone ? <CheckCircle2 size={16} color={C.ok} /> :
-                        isActive ? <Loader2 size={16} className="animate-spin" color={C.cyan} /> :
-                        <Circle size={16} color={C.faint} />}
-                      <Icon size={13} color={isDone || isActive ? C.muted : C.faint} />
-                      <span className="font-body text-sm" style={{ color: isDone || isActive ? C.text : C.faint }}>{step.label}</span>
-                    </div>
-                  );
-                })}
+                {steps.map((step) => <StepRow key={step.key} step={step} />)}
               </div>
+              {running && (
+                <p className="font-mono text-[10.5px] mt-4" style={{ color: C.faint }}>
+                  Keep this page open until processing finishes.
+                </p>
+              )}
               {done && (
                 <div className="fade-in-up mt-5 pt-4" style={{ borderTop: `1px solid ${C.line}` }}>
                   <div className="flex items-center gap-2 mb-3 font-body text-sm" style={{ color: C.ok }}>
-                    <CheckCircle2 size={15} /> Batch processed — orthomosaic ready for review
+                    <CheckCircle2 size={15} /> {processed.photos.length} photos processed
                   </div>
                   <p className="font-mono text-[11px] mb-4" style={{ color: C.faint }}>
                     {isRealEstate
                       ? "These photos become this listing's current aerial set, replacing any prior upload."
-                      : "The aligner registers every frame in this batch against the site's prior capture before diffing."}
+                      : processed.summary
+                        ? "Each lined-up photo's change figure is saved with the flight and used in the client report."
+                        : processed.prior
+                          ? "Nothing lined up with the previous flight, so the client report won't give a change figure for this flight."
+                          : "This is the first flight on this project. The next flight will be compared against it."}
                   </p>
                   {!isRealEstate && (
                     <div className="rounded-lg p-4 mb-4" style={{ background: C.panel2, border: `1px solid ${C.line}` }}>
@@ -1638,7 +1899,8 @@ function ReceivingEngine({ sites, onIngested, onIngestedListing, onOpenSite, onG
                       <TradesEditor trades={tradesOnSite} onChange={setTradesOnSite} />
                     </div>
                   )}
-                  <button onClick={finish} className="btn-modern w-full py-2.5 rounded-lg font-body text-sm font-medium"
+                  <button onClick={finish} disabled={!processed.photos.length}
+                    className="btn-modern w-full py-2.5 rounded-lg font-body text-sm font-medium"
                     style={{ background: C.cyan, color: C.onAccent }}>
                     {isRealEstate ? "Save aerial photos" : "Add to flight log & compare"}
                   </button>
@@ -1658,30 +1920,28 @@ function ReceivingEngine({ sites, onIngested, onIngestedListing, onOpenSite, onG
 function QuickCompare() {
   const [aUrl, setAUrl] = useState(null);
   const [bUrl, setBUrl] = useState(null);
-  const [imgA, setImgA] = useState(null);
-  const [imgB, setImgB] = useState(null);
-  const [diff, setDiff] = useState(null);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState(null);
   const [mode, setMode] = useState("slider");
   const [opacity, setOpacity] = useState(85);
   const [busy, setBusy] = useState(false);
 
-  const readFile = (f, setUrl) => {
+  const readFile = async (f, setUrl) => {
     if (!f) return;
-    const r = new FileReader();
-    r.onload = () => setUrl(r.result);
-    r.readAsDataURL(f);
+    setError(null);
+    try { setUrl((await makeWorkingCopy(f, 2400)).dataUrl); }
+    catch (e) { setError(e.message || "Couldn't read that image."); }
   };
 
   useEffect(() => {
     if (!aUrl || !bUrl) return;
-    setBusy(true);
-    (async () => {
-      const [ca, cb] = await Promise.all([loadImageToCanvas(aUrl), loadImageToCanvas(bUrl)]);
-      setImgA(ca.toDataURL());
-      setImgB(cb.toDataURL());
-      setDiff(diffCanvases(ca, cb));
-      setBusy(false);
-    })();
+    let cancelled = false;
+    setBusy(true); setResult(null);
+    compareImages(aUrl, bUrl)
+      .then((r) => { if (!cancelled) setResult(r); })
+      .catch((e) => { if (!cancelled) setError(e.message); })
+      .finally(() => { if (!cancelled) setBusy(false); });
+    return () => { cancelled = true; };
   }, [aUrl, bUrl]);
 
   const Slot = ({ label, url, onPick }) => (
@@ -1693,16 +1953,19 @@ function QuickCompare() {
           <span className="font-body text-xs" style={{ color: C.muted }}>{label}</span>
         </>
       )}
-      <input type="file" accept="image/*" className="hidden" onChange={(e) => onPick(e.target.files[0])} />
+      <input type="file" accept="image/jpeg,image/png,image/webp" className="hidden" onChange={(e) => onPick(e.target.files[0])} />
     </label>
   );
+
+  const aspect = result ? `${result.width}/${result.height}` : `${W}/${H}`;
 
   return (
     <div>
       <div className="mb-6">
         <h1 className="font-display text-2xl font-semibold" style={{ color: C.text }}>Quick compare</h1>
         <p className="font-body text-sm mt-1" style={{ color: C.muted }}>
-          Drop any two photos of the same location to test the slider, side-by-side, and change-highlight tools directly.
+          Drop two photos or orthomosaic exports (JPG or PNG) of the same place. They're lined up on matching
+          features, then compared.
         </p>
       </div>
       <div className="flex gap-4 mb-4">
@@ -1710,13 +1973,19 @@ function QuickCompare() {
         <Slot label="After image" url={bUrl} onPick={(f) => readFile(f, setBUrl)} />
       </div>
 
-      {busy && (
-        <div className="flex items-center gap-2 font-mono text-xs mb-4" style={{ color: C.muted }}>
-          <Loader2 size={14} className="animate-spin" /> Computing pixel-level difference…
+      {error && (
+        <div className="flex items-center gap-2 font-mono text-xs mb-4" style={{ color: C.orange }}>
+          <AlertCircle size={14} /> {error}
         </div>
       )}
 
-      {diff && imgA && imgB && !busy && (
+      {busy && (
+        <div className="flex items-center gap-2 font-mono text-xs mb-4" style={{ color: C.muted }}>
+          <Loader2 size={14} className="animate-spin" /> Lining up the two images and measuring change…
+        </div>
+      )}
+
+      {result && !busy && (
         <div className="fade-in-up rounded-xl p-4" style={{ background: C.panel, border: `1px solid ${C.line}` }}>
           <div className="flex items-center justify-between mb-4 flex-wrap gap-3">
             <div className="flex items-center gap-2">
@@ -1732,23 +2001,20 @@ function QuickCompare() {
                 </button>
               ))}
             </div>
-            <div className="flex items-center gap-2 font-mono text-[11px]" style={{ color: C.muted }}>
-              <TrendingUp size={13} color={C.orange} />
-              <span style={{ color: C.orange, fontWeight: 600 }}>{diff.percent.toFixed(1)}%</span> changed
-            </div>
+            <ChangeFigure result={result} compact />
           </div>
-          {mode === "slider" && <SliderCompare before={imgA} after={imgB} labelBefore="Before" labelAfter="After" />}
+          {mode === "slider" && <SliderCompare before={result.aUrl} after={result.bUrl} labelBefore="Before" labelAfter="After" aspect={aspect} />}
           {mode === "side" && (
             <div className="grid grid-cols-2 gap-3">
-              <div><img src={imgA} className="w-full rounded-lg" style={{ border: `1px solid ${C.line}` }} /><div className="mt-2"><Badge>Before</Badge></div></div>
-              <div><img src={imgB} className="w-full rounded-lg" style={{ border: `1px solid ${C.line}` }} /><div className="mt-2"><Badge tone="cyan">After</Badge></div></div>
+              <div><img src={result.aUrl} className="w-full rounded-lg" style={{ border: `1px solid ${C.line}` }} /><div className="mt-2"><Badge>Before</Badge></div></div>
+              <div><img src={result.bUrl} className="w-full rounded-lg" style={{ border: `1px solid ${C.line}` }} /><div className="mt-2"><Badge tone="cyan">After</Badge></div></div>
             </div>
           )}
-          {mode === "highlight" && (
+          {mode === "highlight" && (result.maskUrl ? (
             <div>
               <div className="relative w-full rounded-lg overflow-hidden" style={{ border: `1px solid ${C.line}` }}>
-                <img src={imgB} className="w-full block" />
-                <img src={diff.maskUrl} className="absolute inset-0 w-full h-full" style={{ opacity: opacity / 100 }} />
+                <img src={result.bUrl} className="w-full block" />
+                <img src={result.maskUrl} className="absolute inset-0 w-full h-full" style={{ opacity: opacity / 100 }} />
               </div>
               <div className="flex items-center gap-3 mt-3">
                 <span className="font-mono text-[10px]" style={{ color: C.faint }}>OVERLAY</span>
@@ -1756,7 +2022,12 @@ function QuickCompare() {
                 <span className="font-mono text-[10px] w-8 text-right" style={{ color: C.muted }}>{opacity}%</span>
               </div>
             </div>
-          )}
+          ) : (
+            <div className="font-mono text-xs p-6 text-center" style={{ color: C.muted }}>
+              No change highlight: these two images couldn't be lined up.
+            </div>
+          ))}
+          <CompareFootnote result={result} />
         </div>
       )}
     </div>
@@ -1777,40 +2048,45 @@ function PrintableReport({ site, weekA, weekB, weeks }) {
   const [allCaptures, setAllCaptures] = useState([]);
   const [loading, setLoading] = useState(true);
 
+  const [cmp, setCmp] = useState(null);
+
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     (async () => {
-      let ca = null, cb, maskUrl = null, percent = null, mergeUrl = null;
+      let mergeUrl = null, result = null, bOnly = null;
 
       if (hasComparison) {
-        [ca, cb] = await Promise.all([sceneCanvas(weekA), sceneCanvas(weekB)]);
-        const diff = diffCanvases(ca, cb);
-        maskUrl = diff.maskUrl; percent = diff.percent;
-        const mergeCanvas = document.createElement("canvas");
-        mergeCanvas.width = W; mergeCanvas.height = H;
-        const mctx = mergeCanvas.getContext("2d");
-        mctx.drawImage(cb, 0, 0);
-        const maskImg = new Image();
-        await new Promise((res) => { maskImg.onload = res; maskImg.src = maskUrl; });
-        mctx.globalAlpha = 0.85;
-        mctx.drawImage(maskImg, 0, 0);
-        mctx.globalAlpha = 1;
-        mergeUrl = mergeCanvas.toDataURL();
-      } else {
-        cb = await sceneCanvas(weekB);
+        // Compares the first pair of photos taken from the same spot in both flights.
+        const pairs = await pairWeekPhotos(weekA, weekB);
+        if (pairs.length) {
+          result = await compareImages(pairs[0].a.dataUrl, pairs[0].b.dataUrl);
+          if (result.maskUrl) {
+            const [bImg, maskImg] = await Promise.all([loadImageEl(result.bUrl), loadImageEl(result.maskUrl)]);
+            const mergeCanvas = document.createElement("canvas");
+            mergeCanvas.width = result.width; mergeCanvas.height = result.height;
+            const mctx = mergeCanvas.getContext("2d");
+            mctx.drawImage(bImg, 0, 0);
+            mctx.globalAlpha = 0.85;
+            mctx.drawImage(maskImg, 0, 0);
+            mctx.globalAlpha = 1;
+            mergeUrl = mergeCanvas.toDataURL("image/jpeg", 0.9);
+          }
+        }
       }
+      if (!result) bOnly = (await sceneCanvas(weekB)).toDataURL();
 
       const captures = await Promise.all(weeks.map(async (w) => {
-        const c = hasComparison && w.n === weekA.n ? ca : w.n === weekB.n ? cb : await sceneCanvas(w);
+        const c = await sceneCanvas(w);
         return { n: w.n, date: w.date, trades: w.trades || [], note: w.note || "", url: c.toDataURL() };
       }));
 
       if (cancelled) return;
-      setImgA(hasComparison ? ca.toDataURL() : null);
-      setImgB(cb.toDataURL());
+      setCmp(result);
+      setImgA(result ? result.aUrl : null);
+      setImgB(result ? result.bUrl : bOnly);
       setMerged(mergeUrl);
-      setPct(percent);
+      setPct(result && result.aligned ? result.percent : null);
       setAllCaptures(captures);
       setLoading(false);
     })();
@@ -1872,7 +2148,7 @@ function PrintableReport({ site, weekA, weekB, weeks }) {
                 ? { label: "Comparing", value: `W${weekA.n} → W${weekB.n}` }
                 : { label: "Latest capture", value: `W${weekB.n} · ${weekB.date}` },
               hasComparison
-                ? { label: "Area changed", value: `${pct.toFixed(1)}%`, accent: true }
+                ? { label: "Area changed", value: pct !== null ? `${pct.toFixed(1)}%` : "Not measured", accent: pct !== null }
                 : { label: "Status", value: "Baseline flight" },
             ].map((s) => (
               <div key={s.label} className="rounded-lg p-3" style={{ background: INK.panel, border: `1px solid ${INK.line}` }}>
@@ -1889,7 +2165,7 @@ function PrintableReport({ site, weekA, weekB, weeks }) {
             </p>
           </div>
 
-          {hasComparison ? (
+          {hasComparison && imgA ? (
             <>
               <div className="font-display text-sm font-semibold mb-3" style={{ color: INK.text }}>
                 Capture comparison — W{weekA.n} ({weekA.date}) to W{weekB.n} ({weekB.date})
@@ -1905,11 +2181,22 @@ function PrintableReport({ site, weekA, weekB, weeks }) {
                 </div>
               </div>
 
-              <div className="font-display text-sm font-semibold mb-3" style={{ color: INK.text }}>Change highlight</div>
-              <img src={merged} className="w-full rounded-lg mb-1.5" style={{ border: `1px solid ${INK.line}` }} />
-              <div className="font-mono text-[10px] mb-8" style={{ color: INK.muted }}>
-                Orange-highlighted regions mark automated, pixel-level change between the two captures above — {pct.toFixed(1)}% of the visible site surface.
-              </div>
+              {merged ? (
+                <>
+                  <div className="font-display text-sm font-semibold mb-3" style={{ color: INK.text }}>Change highlight</div>
+                  <img src={merged} className="w-full rounded-lg mb-1.5" style={{ border: `1px solid ${INK.line}` }} />
+                  <div className="font-mono text-[10px] mb-8" style={{ color: INK.muted }}>
+                    The later photo was lined up with the earlier one on {cmp.inlierCount} matching features. Orange marks
+                    ground that looks different: {pct.toFixed(1)}% of the area both photos cover. Shadows, vehicles and
+                    lighting can also show as change.
+                  </div>
+                </>
+              ) : (
+                <div className="font-mono text-[10px] mb-8" style={{ color: INK.muted }}>
+                  These two photos couldn't be lined up with each other, so this report shows them side by side without a
+                  change figure.
+                </div>
+              )}
             </>
           ) : (
             <>
@@ -1918,9 +2205,9 @@ function PrintableReport({ site, weekA, weekB, weeks }) {
               </div>
               <img src={imgB} className="w-full rounded-lg mb-1.5" style={{ border: `1px solid ${INK.line}` }} />
               <div className="font-mono text-[10px] mb-8" style={{ color: INK.muted }}>
-                This is the only capture on record for the selection above, so there's no prior flight to compare it
-                against yet — once a second flight is logged, this report will include a week-over-week change
-                comparison automatically.
+                {hasComparison
+                  ? "None of the photos in these two flights were taken from the same spot, so there's no side-by-side comparison for this selection."
+                  : "This is the only capture on record for the selection above, so there's no prior flight to compare it against yet. Once a second flight is logged, this report will include a comparison."}
               </div>
             </>
           )}
@@ -1947,7 +2234,7 @@ function PrintableReport({ site, weekA, weekB, weeks }) {
             <span className="font-mono text-[9.5px]" style={{ color: INK.faint }}>
               Flown &amp; processed by Wisconsin Aerial · imagery captured via DJI Air 3S
             </span>
-            <span className="font-mono text-[9.5px]" style={{ color: INK.faint }}>Automated change detection, not a survey-grade measurement</span>
+            <span className="font-mono text-[9.5px]" style={{ color: INK.faint }}>Visual change detection, not a survey-grade measurement</span>
           </div>
         </div>
       </div>
@@ -2050,16 +2337,17 @@ function ClientPortal({ site, mode, onExitPreview, initialTab = "interactive" })
   const [selected, setSelected] = useState(() =>
     weeks.length >= 2 ? [weeks[weeks.length - 2].n, weeks[weeks.length - 1].n] : weeks.length === 1 ? [weeks[0].n] : []
   );
-  const [latestPct, setLatestPct] = useState(null);
+  const [latestPct, setLatestPct] = useState(undefined); // undefined = measuring, null = couldn't line up
   const [tab, setTab] = useState(initialTab);
 
   useEffect(() => {
     if (weeks.length < 2) return;
     let cancelled = false;
+    setLatestPct(undefined);
     (async () => {
       const a = weeks[weeks.length - 2], b = weeks[weeks.length - 1];
-      const [ca, cb] = await Promise.all([sceneCanvas(a), sceneCanvas(b)]);
-      if (!cancelled) setLatestPct(diffCanvases(ca, cb).percent);
+      const p = await changeBetweenFlights(a, b).catch(() => null);
+      if (!cancelled) setLatestPct(p);
     })();
     return () => { cancelled = true; };
   }, [site]);
@@ -2171,7 +2459,7 @@ function ClientPortal({ site, mode, onExitPreview, initialTab = "interactive" })
           <ClientStat icon={Clock} label="Tracking since" value={first?.date ?? "—"} />
           <ClientStat icon={Calendar} label="Latest capture" value={last?.date ?? "—"} />
           <ClientStat icon={TrendingUp} label="Change, last flight" tone="orange"
-            value={!canDiff ? "—" : latestPct === null ? "…" : `${latestPct.toFixed(1)}%`} />
+            value={!canDiff ? "—" : latestPct === undefined ? "…" : latestPct === null ? "Not measured" : `${latestPct.toFixed(1)}%`} />
         </div>
 
         {weeks.length === 0 ? (
@@ -2733,7 +3021,11 @@ export default function App() {
 
   // Local (no-Supabase) persistence — unchanged from the original build. Once
   // Supabase is configured it becomes the source of truth and this is skipped.
-  useEffect(() => { if (!supabaseMode) persistSites(sites); }, [sites, supabaseMode]);
+  useEffect(() => {
+    if (!supabaseMode && !persistSites(sites)) {
+      setDataError("This browser's storage is full, so the latest change isn't saved and will be lost on reload. Turn on cloud sync (see supabase/README.md) to store flights online.");
+    }
+  }, [sites, supabaseMode]);
   useEffect(() => { persistSession(session); }, [session]);
 
   // Restores the operator's Supabase auth session on load and reacts to
