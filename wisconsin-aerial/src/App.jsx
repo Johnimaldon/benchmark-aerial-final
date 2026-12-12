@@ -7,14 +7,17 @@ import {
   Images, Compass, Clock, ChevronDown, Download, FileText,
   Lock, KeyRound, Settings, Trash2, Plus, Pencil, RefreshCw, ShieldAlert,
   Factory, Warehouse, TreePine, Eye, EyeOff, AlertCircle, UserCog,
-  Sparkles, Video, Image as ImageIcon, ScrollText, Mail, FileUp, HardDrive
+  Sparkles, Video, Image as ImageIcon, ScrollText, Mail, FileUp, HardDrive,
+  ChevronLeft, ZoomIn, ZoomOut, Maximize2, UserPlus
 } from "lucide-react";
 import { isSupabaseConfigured } from "./lib/supabaseClient";
+import reportBanner from "./assets/wisconsin-aerial-banner.png";
 import * as db from "./lib/data";
 import { signInOperator, signOutOperator, getOperatorSession, onOperatorAuthChange } from "./lib/auth";
 import { compareImages, makeWorkingCopy, thumbnailVector, thumbDistance } from "./lib/compare";
 import { readFileMeta } from "./lib/exif";
-import { matchSiteByGps, pairByGps, hasGps, formatDistance } from "./lib/geo";
+import { photoListIsComplete, guessFileRole } from "./lib/capture";
+import { matchSiteByGps, pairByGps, hasGps, formatDistance, batchCentre } from "./lib/geo";
 import { loadLocalSites, saveLocalSites, requestPersistentStorage } from "./lib/localStore";
 import { buildProjectFile, projectFileName, downloadJson, parseProjectFile, asCopy, PROJECT_FILE_EXT } from "./lib/projectFile";
 
@@ -114,10 +117,22 @@ const FONTS = `
   }
 }
 
+#print-root { display: none; }
 @media print {
-  body * { visibility: hidden; }
-  #printable-report, #printable-report * { visibility: visible; }
-  #printable-report { position: absolute; inset: 0; width: 100%; margin: 0; }
+  @page { margin: 10mm; }
+  html, body { background: #FFFFFF !important; height: auto !important; overflow: visible !important; }
+  * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  /* "Download PDF" copies the report into #print-root at the top of the page and
+     hides everything else, so nothing around it can cut the report to one page. */
+  body.printing > *:not(#print-root) { display: none !important; }
+  body.printing #print-root { display: block; }
+  #print-root #printable-report { border-radius: 0 !important; overflow: visible !important; }
+  #print-root img { break-inside: avoid; page-break-inside: avoid; max-height: 235mm; object-fit: contain; }
+  .print-keep { break-inside: avoid; page-break-inside: avoid; }
+  /* Fallback for Ctrl+P / Cmd+P without the button. */
+  body:not(.printing) * { visibility: hidden; }
+  body:not(.printing) #printable-report, body:not(.printing) #printable-report * { visibility: visible; }
+  body:not(.printing) #printable-report { position: absolute; left: 0; top: 0; width: 100%; margin: 0; overflow: visible !important; }
   .no-print { display: none !important; }
 }
 `;
@@ -341,6 +356,15 @@ function persistSession(session) {
   } catch {}
 }
 
+// Three kinds of project. "oneTime" (single visit) keeps its capture as a flight,
+// exactly like a construction project, so it can be switched to ongoing progress
+// monitoring later without moving anything.
+const MODE_LABEL = { construction: "Construction", oneTime: "Single visit", realEstate: "Real estate" };
+function normalizeMode(mode) {
+  return mode === "realEstate" || mode === "oneTime" ? mode : "construction";
+}
+const isFlightMode = (mode) => normalizeMode(mode) !== "realEstate";
+
 function makeNewProject({ name, address, client, type, iconKey, lat, lon, mode }, existingIds) {
   const id = uniqueId(slugify(name), existingIds);
   return {
@@ -353,7 +377,7 @@ function makeNewProject({ name, address, client, type, iconKey, lat, lon, mode }
     lon: Number(lon) || 0,
     iconKey,
     icon: resolveIcon(iconKey),
-    mode: mode === "realEstate" ? "realEstate" : "construction",
+    mode: normalizeMode(mode),
     accessCode: defaultAccessCode(id),
     clientAccessEnabled: true,
     _weeks: [],
@@ -395,7 +419,7 @@ function sceneCanvas(weekEntry) {
 // The photos a flight has to compare with: its full batch when it has one, else
 // its single hero image (flights added before multi-photo batches).
 function comparablePhotos(week) {
-  if (week.photos && week.photos.length) return week.photos.filter((p) => p.dataUrl);
+  if (photoListIsComplete(week)) return week.photos.filter((p) => p.dataUrl);
   return week.dataUrl ? [{ id: `${week.id || week.n}-hero`, dataUrl: week.dataUrl }] : [];
 }
 
@@ -803,50 +827,266 @@ function MediaTypeGallery({ type, weekA, weekB }) {
   );
 }
 
-// One flight on its own: what a client sees on a project's first flight, or when
-// they pick a single capture on the flight log. Nothing is compared here.
-function SingleFlightView({ week, note }) {
-  const [tab, setTab] = useState("still");
-  const items = tab === "still"
-    ? comparablePhotos(week).map((p) => ({ id: p.id, type: "still", url: p.dataUrl }))
-    : mediaForWeek(week, tab);
-  const meta = MEDIA_TABS.find((t) => t.id === tab);
+// Everything one capture holds, in viewing order. Orthomosaics come first because
+// they show the whole site in one image; then the drone photos; then panoramas.
+// Videos are kept apart since they can't be zoomed or paged through.
+const KIND_LABEL = { ortho: "Orthomosaic", photo: "Photo", panorama: "Panorama" };
+function captureItems(week) {
+  if (!week) return { images: [], videos: [], counts: { ortho: 0, photo: 0, panorama: 0, video: 0 } };
+  const isImage = (m) => m.url && !String(m.url).startsWith("data:video");
+  const orthos = orthoImages(week).map((m) => ({ id: m.id, kind: "ortho", url: m.url, name: m.name }));
+  const photos = comparablePhotos(week).map((p) => ({ id: p.id, kind: "photo", url: p.dataUrl, name: p.name, takenAt: p.takenAt }));
+  const panos = mediaForWeek(week, "panorama").filter(isImage).map((m) => ({ id: m.id, kind: "panorama", url: m.url, name: m.name }));
+  const videos = mediaForWeek(week, "video");
+  return {
+    images: [...orthos, ...photos, ...panos],
+    videos,
+    counts: { ortho: orthos.length, photo: photos.length, panorama: panos.length, video: videos.length },
+  };
+}
+
+function downloadName(site, item, index) {
+  const base = slugify(site?.name || "site") || "site";
+  const ext = /^data:image\/png/.test(item.url) ? "png" : "jpg";
+  return `${base}-${item.kind}-${index + 1}.${ext}`;
+}
+
+// Saves an image to the viewer's device. Data URLs download directly; files kept in
+// cloud storage come from another address, so they're fetched first (a plain link
+// with a download name would just open them in a new tab).
+async function saveImage(url, filename) {
+  let href = url, revoke = null;
+  if (!String(url).startsWith("data:")) {
+    try {
+      const blob = await (await fetch(url)).blob();
+      href = URL.createObjectURL(blob);
+      revoke = href;
+    } catch {
+      window.open(url, "_blank", "noopener");
+      return;
+    }
+  }
+  const a = document.createElement("a");
+  a.href = href; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  if (revoke) setTimeout(() => URL.revokeObjectURL(revoke), 4000);
+}
+
+// Full-screen image viewer: arrow keys or buttons page through the capture, the
+// zoom buttons (or a click on the image) enlarge it, and Download saves the copy
+// the portal keeps (photos 2048 px, orthomosaics and panoramas up to 4096 px).
+function Lightbox({ site, items, index, onIndex, onClose }) {
+  const [zoom, setZoom] = useState(1);
+  const scroller = useRef(null);
+  // Mouse drag pans a zoomed image. A drag that moved must not also count as a click.
+  const drag = useRef(null);
+  const dragged = useRef(false);
+  const item = items[index];
+  useEffect(() => { setZoom(1); }, [index]);
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === "Escape") onClose();
+      else if (e.key === "ArrowRight" && index < items.length - 1) onIndex(index + 1);
+      else if (e.key === "ArrowLeft" && index > 0) onIndex(index - 1);
+    };
+    window.addEventListener("keydown", onKey);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => { window.removeEventListener("keydown", onKey); document.body.style.overflow = prevOverflow; };
+  }, [index, items.length, onIndex, onClose]);
+
+  // Zooms in on the clicked point so it stays under the pointer.
+  const zoomAt = (next, e) => {
+    const el = scroller.current;
+    if (!el) { setZoom(next); return; }
+    const rect = el.getBoundingClientRect();
+    const fx = e ? (e.clientX - rect.left + el.scrollLeft) / el.scrollWidth : 0.5;
+    const fy = e ? (e.clientY - rect.top + el.scrollTop) / el.scrollHeight : 0.5;
+    setZoom(next);
+    requestAnimationFrame(() => {
+      el.scrollLeft = fx * el.scrollWidth - el.clientWidth / 2;
+      el.scrollTop = fy * el.scrollHeight - el.clientHeight / 2;
+    });
+  };
+  if (!item) return null;
+  const btn = "btn-modern flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-mono text-[11px]";
+  const btnStyle = { background: "rgba(255,255,255,0.1)", color: "#fff" };
+  return (
+    <div className="no-print fixed inset-0 z-[60] flex flex-col" style={{ background: "rgba(8,12,20,0.97)" }}
+      role="dialog" aria-modal="true" aria-label={`${KIND_LABEL[item.kind]} ${index + 1} of ${items.length}`}>
+      <div className="flex items-center justify-between gap-2 px-3 py-2.5 flex-wrap" style={{ color: "#fff" }}>
+        <div className="font-mono text-[11px]" style={{ color: "rgba(255,255,255,0.75)" }}>
+          {KIND_LABEL[item.kind]} · {index + 1} of {items.length}
+        </div>
+        <div className="flex items-center gap-1.5">
+          <button className={btn} style={btnStyle} onClick={() => zoomAt(Math.max(1, zoom / 2))} disabled={zoom <= 1} aria-label="Zoom out">
+            <ZoomOut size={14} />
+          </button>
+          <span className="font-mono text-[11px] w-9 text-center">{zoom}×</span>
+          <button className={btn} style={btnStyle} onClick={() => zoomAt(Math.min(8, zoom * 2))} disabled={zoom >= 8} aria-label="Zoom in">
+            <ZoomIn size={14} />
+          </button>
+          <button className={btn} style={btnStyle} onClick={() => saveImage(item.url, downloadName(site, item, index))}>
+            <Download size={14} /> Download
+          </button>
+          <button className={btn} style={btnStyle} onClick={onClose} aria-label="Close"><X size={15} /></button>
+        </div>
+      </div>
+      <div className="relative flex-1 min-h-0">
+        <div ref={scroller} className="absolute inset-0 overflow-auto"
+          style={{ cursor: zoom > 1 ? "grab" : undefined }}
+          onPointerDown={(e) => {
+            dragged.current = false;
+            if (zoom <= 1 || e.pointerType !== "mouse" || e.button !== 0) return;
+            const el = scroller.current;
+            drag.current = { x: e.clientX, y: e.clientY, left: el.scrollLeft, top: el.scrollTop };
+            e.preventDefault();
+          }}
+          onPointerMove={(e) => {
+            const d = drag.current;
+            if (!d) return;
+            const dx = e.clientX - d.x, dy = e.clientY - d.y;
+            if (Math.abs(dx) + Math.abs(dy) > 4) dragged.current = true;
+            scroller.current.scrollLeft = d.left - dx;
+            scroller.current.scrollTop = d.top - dy;
+          }}
+          onPointerUp={() => { drag.current = null; }}
+          onPointerLeave={() => { drag.current = null; }}>
+          <div style={{ width: `${zoom * 100}%`, height: `${zoom * 100}%`, minWidth: "100%", minHeight: "100%" }}
+            className="flex items-center justify-center p-2">
+            <img src={item.url} alt={`${KIND_LABEL[item.kind]} ${index + 1}`}
+              draggable={false}
+              onClick={(e) => { if (dragged.current) { dragged.current = false; return; } zoomAt(zoom === 1 ? 2 : 1, e); }}
+              style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain", cursor: zoom === 1 ? "zoom-in" : "inherit",
+                width: zoom === 1 ? undefined : "100%", height: zoom === 1 ? undefined : "100%" }} />
+          </div>
+        </div>
+        {index > 0 && (
+          <button onClick={() => onIndex(index - 1)} aria-label="Previous"
+            className="btn-modern absolute left-2 top-1/2 -translate-y-1/2 p-2 rounded-full" style={{ background: "rgba(0,0,0,0.5)" }}>
+            <ChevronLeft size={20} color="#fff" />
+          </button>
+        )}
+        {index < items.length - 1 && (
+          <button onClick={() => onIndex(index + 1)} aria-label="Next"
+            className="btn-modern absolute right-2 top-1/2 -translate-y-1/2 p-2 rounded-full" style={{ background: "rgba(0,0,0,0.5)" }}>
+            <ChevronRight size={20} color="#fff" />
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// The site as one capture shows it: a large cover image (the orthomosaic when there
+// is one), every image below it, and tabs for each kind of media the capture has.
+// Clicking any image opens it full screen. Used for single-visit projects and for
+// any one flight picked on a progress-monitoring project.
+function CaptureViewer({ site, week, emptyText = "No imagery in this capture yet." }) {
+  const { images, videos, counts } = captureItems(week);
+  const [tab, setTab] = useState("overview");
+  const [open, setOpen] = useState(null);
+  useEffect(() => { setTab("overview"); setOpen(null); }, [week?.id, week?.n]);
+
+  const tabs = [
+    { id: "overview", label: "Overview", icon: Maximize2, count: null },
+    { id: "ortho", label: "Orthomosaic", icon: Layers, count: counts.ortho },
+    { id: "photo", label: "Photos", icon: ImageIcon, count: counts.photo },
+    { id: "panorama", label: "Panoramas", icon: ImageIcon, count: counts.panorama },
+    { id: "video", label: "Video", icon: Video, count: counts.video },
+  ].filter((t) => t.count === null || t.count > 0);
+
+  if (!images.length && !videos.length) {
+    return (
+      <div className="rounded-xl p-10 text-center font-body text-sm flex flex-col items-center gap-2"
+        style={{ background: C.panel, border: `1px solid ${C.line}`, color: C.muted }}>
+        <Satellite size={20} color={C.faint} /> {emptyText}
+      </div>
+    );
+  }
+
+  const hero = images[0];
+  const thumbs = (list) => (
+    <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+      {list.map((m) => {
+        const i = images.indexOf(m);
+        return (
+          <button key={m.id} onClick={() => setOpen(i)} className="card-lift relative rounded-lg overflow-hidden text-left"
+            style={{ border: `1px solid ${C.line}`, background: C.panel2 }} aria-label={`Open ${KIND_LABEL[m.kind]} ${i + 1}`}>
+            <img src={m.url} className="w-full object-cover" style={{ aspectRatio: `${W}/${H}` }} loading="lazy" />
+            {m.kind !== "photo" && (
+              <div className="absolute top-1.5 left-1.5"><Badge tone="overlayCyan">{KIND_LABEL[m.kind]}</Badge></div>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+
   return (
     <div>
-      <div className="flex items-center gap-2 mb-4 flex-wrap">
-        {MEDIA_TABS.map((t) => (
-          <button key={t.id} onClick={() => setTab(t.id)}
-            className="btn-modern flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-body"
-            style={{
-              background: tab === t.id ? C.cyan : C.panel2,
-              color: tab === t.id ? C.onAccent : C.muted,
-              fontWeight: tab === t.id ? 600 : 400,
-            }}>
-            <t.icon size={13} /> {t.label}
-          </button>
-        ))}
-      </div>
+      {tabs.length > 1 && (
+        <div className="no-print flex items-center gap-2 mb-4 flex-wrap">
+          {tabs.map((t) => (
+            <button key={t.id} onClick={() => setTab(t.id)}
+              className="btn-modern flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-body"
+              style={{ background: tab === t.id ? C.cyan : C.panel2, color: tab === t.id ? C.onAccent : C.muted, fontWeight: tab === t.id ? 600 : 400 }}>
+              <t.icon size={13} /> {t.label}{t.count !== null ? ` (${t.count})` : ""}
+            </button>
+          ))}
+        </div>
+      )}
+
       <div className="fade-in-up rounded-xl p-4" style={{ background: C.panel, border: `1px solid ${C.line}` }}>
-        <div className="font-mono text-[11px] mb-3" style={{ color: C.faint }}>W{week.n} · {week.date}</div>
-        {items.length ? (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {items.map((m) => m.type === "video" ? (
-              <video key={m.id} src={m.url} controls className="w-full rounded-lg"
-                style={{ border: `1px solid ${C.line}`, aspectRatio: `${W}/${H}`, background: "#000" }} />
-            ) : (
-              <a key={m.id} href={m.url} target="_blank" rel="noreferrer">
-                <img src={m.url} className="w-full rounded-lg object-cover"
-                  style={{ border: `1px solid ${C.line}`, aspectRatio: `${W}/${H}` }} />
-              </a>
+        {tab === "overview" && (
+          <>
+            {hero ? (
+              <button onClick={() => setOpen(0)} className="relative block w-full rounded-lg overflow-hidden mb-2"
+                style={{ background: "#0B1220", border: `1px solid ${C.line}` }} aria-label={`Open ${KIND_LABEL[hero.kind]} full screen`}>
+                <img src={hero.url} className="w-full object-contain mx-auto" style={{ maxHeight: "68vh" }} />
+                <div className="absolute top-2 left-2"><Badge tone="overlayCyan">{KIND_LABEL[hero.kind]}</Badge></div>
+                <div className="absolute bottom-2 right-2"><Badge tone="overlayMuted">Click to zoom</Badge></div>
+              </button>
+            ) : null}
+            <div className="flex items-center justify-between gap-2 flex-wrap mb-4">
+              <span className="font-mono text-[11px]" style={{ color: C.faint }}>Captured {week.date}</span>
+              <span className="font-mono text-[11px]" style={{ color: C.faint }}>
+                {[counts.ortho && `${counts.ortho} orthomosaic${counts.ortho > 1 ? "s" : ""}`,
+                  counts.photo && `${counts.photo} photo${counts.photo > 1 ? "s" : ""}`,
+                  counts.panorama && `${counts.panorama} panorama${counts.panorama > 1 ? "s" : ""}`,
+                  counts.video && `${counts.video} video${counts.video > 1 ? "s" : ""}`].filter(Boolean).join(" · ")}
+              </span>
+            </div>
+            {images.length > 1 && thumbs(images.slice(1))}
+            {!hero && videos.map((m) => (
+              <video key={m.id} src={m.url} controls className="w-full rounded-lg mb-3" style={{ border: `1px solid ${C.line}`, background: "#000" }} />
+            ))}
+          </>
+        )}
+        {(tab === "ortho" || tab === "photo" || tab === "panorama") && thumbs(images.filter((m) => m.kind === tab))}
+        {tab === "video" && (
+          <div className="grid grid-cols-1 gap-3">
+            {videos.map((m) => (
+              <video key={m.id} src={m.url} controls className="w-full rounded-lg" style={{ border: `1px solid ${C.line}`, background: "#000" }} />
             ))}
           </div>
-        ) : (
-          <div className="rounded-lg p-8 text-center font-mono text-xs" style={{ background: C.panel2, color: C.faint, border: `1px dashed ${C.line}` }}>
-            {tab === "ortho" ? "No orthomosaic attached to this flight" : `No ${(meta?.label || tab).toLowerCase()} for this flight`}
-          </div>
         )}
-        {note && <p className="font-mono text-[10px] mt-3" style={{ color: C.faint }}>{note}</p>}
       </div>
+      {open !== null && (
+        <Lightbox site={site} items={images} index={open} onIndex={setOpen} onClose={() => setOpen(null)} />
+      )}
+    </div>
+  );
+}
+
+// One flight on its own: a project's first flight, or a single capture picked on
+// the flight log. Nothing is compared here.
+function SingleFlightView({ site, week, note }) {
+  return (
+    <div>
+      <div className="font-mono text-[11px] mb-3" style={{ color: C.faint }}>W{week.n} · {week.date}</div>
+      <CaptureViewer site={site} week={week} emptyText="No imagery in this flight." />
+      {note && <p className="font-mono text-[10px] mt-3" style={{ color: C.faint }}>{note}</p>}
     </div>
   );
 }
@@ -882,6 +1122,7 @@ function MediaWorkspace({ site, weekA, weekB }) {
 /* ------------------------------------------------------------------ */
 function SiteCard({ site, onOpen, index = 0 }) {
   const isRealEstate = site.mode === "realEstate";
+  const isOneTime = site.mode === "oneTime";
   const [thumb, setThumb] = useState(null);
   const [pct, setPct] = useState(null);
   const weeks = site._weeks;
@@ -898,7 +1139,7 @@ function SiteCard({ site, onOpen, index = 0 }) {
       const cb = await sceneCanvas(last);
       if (cancelled) return;
       setThumb(cb.toDataURL());
-      if (prev) {
+      if (prev && !isOneTime) {
         const p = await changeBetweenFlights(prev, last).catch(() => null);
         if (!cancelled) setPct(p);
       }
@@ -926,7 +1167,11 @@ function SiteCard({ site, onOpen, index = 0 }) {
           hasImage && <div className="absolute top-2 left-2"><Badge tone="overlayCyan">Listing</Badge></div>
         ) : (
           <>
-            {last && <div className="absolute top-2 left-2"><Badge tone="overlayCyan">W{last.n} · {last.date}</Badge></div>}
+            {last && (
+              <div className="absolute top-2 left-2">
+                <Badge tone="overlayCyan">{isOneTime ? `Single visit · ${last.date}` : `W${last.n} · ${last.date}`}</Badge>
+              </div>
+            )}
             {pct !== null && (
               <div className="absolute top-2 right-2"><Badge tone={pct > 4 ? "overlayOrange" : "overlayMuted"}>{pct.toFixed(1)}% Δ this week</Badge></div>
             )}
@@ -973,7 +1218,7 @@ function Dashboard({ sites, onOpen, onGoToAdmin }) {
           <Plane size={22} color={C.cyan} />
           <h2 className="font-display text-lg font-semibold" style={{ color: C.text }}>No projects yet</h2>
           <p className="font-body text-sm max-w-sm" style={{ color: C.muted }}>
-            Set up your first project in Admin controls, then send flight imagery for it through the Receiving engine.
+            Drop a flight's photos into the Receiving engine and start the client's project right there, or set one up in Admin controls first.
           </p>
           <button onClick={onGoToAdmin} className="btn-modern mt-2 flex items-center gap-1.5 px-4 py-2.5 rounded-lg font-body text-sm font-medium"
             style={{ background: C.cyan, color: C.onAccent, boxShadow: "0 8px 24px -8px rgba(28,100,214,0.4)" }}>
@@ -1083,7 +1328,7 @@ function WeekTradesRow({ week, onSave }) {
   );
 }
 
-function WeekNoteRow({ site, week, onSave }) {
+function WeekNoteRow({ site, week, onSave, label, allowDraft = true, placeholder = "Describe what's happening on site this week…", emptyText = "No activity narrative recorded." }) {
   const [editing, setEditing] = useState(false);
   const note = week.note || "";
   const mode = week.noteMode || "manual";
@@ -1097,7 +1342,7 @@ function WeekNoteRow({ site, week, onSave }) {
   return (
     <div className="rounded-lg p-3" style={{ background: C.panel, border: `1px solid ${C.line}` }}>
       <div className="flex items-center justify-between gap-2">
-        <span className="font-mono text-xs" style={{ color: C.text }}>W{week.n} · {week.date}</span>
+        <span className="font-mono text-xs" style={{ color: C.text }}>{label || `W${week.n} · ${week.date}`}</span>
         <div className="flex items-center gap-2">
           {note && !editing && <Badge tone={mode === "ai" ? "cyan" : "muted"}>{mode === "ai" ? "Auto draft" : "Manual"}</Badge>}
           {!editing && (
@@ -1110,14 +1355,16 @@ function WeekNoteRow({ site, week, onSave }) {
       {editing ? (
         <div className="mt-2 space-y-2">
           <textarea value={draft} onChange={(e) => { setDraft(e.target.value); setDraftMode("manual"); }} rows={3}
-            placeholder="Describe what's happening on site this week…"
+            placeholder={placeholder}
             className="w-full rounded-lg px-3 py-2 font-body text-xs outline-none resize-none" style={inputStyle} />
           <div className="flex items-center gap-2 flex-wrap">
-            <button type="button" onClick={generate}
-              className="btn-modern flex items-center gap-1.5 px-3 py-1.5 rounded-md font-mono text-[10px]"
-              style={{ background: C.panel2, color: C.cyan, border: `1px solid ${C.line}` }}>
-              <Sparkles size={12} /> Generate draft
-            </button>
+            {allowDraft && (
+              <button type="button" onClick={generate}
+                className="btn-modern flex items-center gap-1.5 px-3 py-1.5 rounded-md font-mono text-[10px]"
+                style={{ background: C.panel2, color: C.cyan, border: `1px solid ${C.line}` }}>
+                <Sparkles size={12} /> Generate draft
+              </button>
+            )}
             <button type="button" onClick={save}
               className="btn-modern px-3 py-1.5 rounded-md font-mono text-[10px] font-medium" style={{ background: C.cyan, color: C.onAccent }}>
               Save
@@ -1129,14 +1376,14 @@ function WeekNoteRow({ site, week, onSave }) {
         </div>
       ) : (
         <p className="font-body text-xs mt-2 leading-relaxed" style={{ color: note ? C.muted : C.faint }}>
-          {note || "No activity narrative recorded."}
+          {note || emptyText}
         </p>
       )}
     </div>
   );
 }
 
-function WeekMediaRow({ week, onAddMedia, onRemoveMedia }) {
+function WeekMediaRow({ week, onAddMedia, onRemoveMedia, label }) {
   const [type, setType] = useState("panorama");
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState(null);
@@ -1171,7 +1418,7 @@ function WeekMediaRow({ week, onAddMedia, onRemoveMedia }) {
   return (
     <div className="rounded-lg p-3" style={{ background: C.panel, border: `1px solid ${C.line}` }}>
       <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
-        <span className="font-mono text-xs" style={{ color: C.text }}>W{week.n} · {week.date}</span>
+        <span className="font-mono text-xs" style={{ color: C.text }}>{label || `W${week.n} · ${week.date}`}</span>
         <div className="flex items-center gap-1.5">
           <select value={type} onChange={(e) => setType(e.target.value)}
             className="rounded-md px-1.5 py-1 font-mono text-[10px] outline-none" style={inputStyle}>
@@ -1311,6 +1558,78 @@ function RealEstateBody({ site, onGoToIngest, onUpdateDescription }) {
   );
 }
 
+// Admin page for a single-visit project: the site as the client will see it, notes
+// for the client, and a place to attach an orthomosaic, panorama or video later.
+function OneTimeBody({ site, onGoToIngest, onUpdateNote, onAddMedia, onRemoveMedia }) {
+  const weeks = site._weeks;
+  const [visitN, setVisitN] = useState(weeks.length ? weeks[weeks.length - 1].n : null);
+  const week = weeks.find((w) => w.n === visitN) || weeks[weeks.length - 1];
+  if (!week) {
+    return (
+      <div className="rounded-xl p-8 text-center font-body text-sm flex flex-col items-center gap-3" style={{ background: C.panel, border: `1px solid ${C.line}`, color: C.muted }}>
+        <Satellite size={20} color={C.faint} />
+        <span>No capture saved yet for this client.</span>
+        <button onClick={onGoToIngest}
+          className="btn-modern flex items-center gap-1.5 px-3.5 py-2 rounded-lg font-body text-xs font-medium"
+          style={{ background: C.cyan, color: "#FFFFFF" }}>
+          <FolderInput size={13} /> Add the capture
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div>
+      {weeks.length > 1 && <VisitPicker weeks={weeks} value={week.n} onChange={setVisitN} />}
+      <CaptureViewer site={site} week={week} />
+
+      <div className="mt-6">
+        <div className="flex items-center gap-2 mb-1">
+          <ScrollText size={15} color={C.cyan} />
+          <h2 className="font-display text-base font-semibold" style={{ color: C.text }}>Notes for the client</h2>
+        </div>
+        <p className="font-body text-xs mb-3" style={{ color: C.muted }}>
+          Shown at the top of their page and in the PDF: what you captured, anything you noticed, what's included.
+        </p>
+        <WeekNoteRow site={site} week={week} allowDraft={false} label={`Capture · ${week.date}`}
+          placeholder="For example: Full-site photos and an orthomosaic of the lot, flown at 200 ft. Downloads are in the Photos tab."
+          emptyText="No notes yet."
+          onSave={(n, text, mode) => onUpdateNote(site.id, n, text, mode)} />
+      </div>
+
+      <div className="mt-6">
+        <h2 className="font-display text-base font-semibold mb-1" style={{ color: C.text }}>Add an orthomosaic, panorama or video</h2>
+        <p className="font-body text-xs mb-3" style={{ color: C.muted }}>
+          Export the orthomosaic from your mapping software as JPG or PNG. It becomes the main image on the client's page.
+        </p>
+        <WeekMediaRow week={week} label={`Capture · ${week.date}`}
+          onAddMedia={(n, item) => onAddMedia(site.id, n, item)}
+          onRemoveMedia={(n, id) => onRemoveMedia(site.id, n, id)} />
+      </div>
+
+      <p className="font-mono text-[10px] mt-6" style={{ color: C.faint }}>
+        Client coming back for regular flights? Edit this project in Admin controls and change its type to Construction.
+        This capture becomes the first flight of their progress timeline.
+      </p>
+    </div>
+  );
+}
+
+// Date chips for a single-visit project that has more than one capture.
+function VisitPicker({ weeks, value, onChange }) {
+  return (
+    <div className="no-print flex items-center gap-2 mb-4 flex-wrap">
+      <span className="font-mono text-[10px] uppercase tracking-widest" style={{ color: C.faint }}>Visit</span>
+      {[...weeks].reverse().map((w) => (
+        <button key={w.n} onClick={() => onChange(w.n)}
+          className="btn-modern px-3 py-1.5 rounded-md font-mono text-[11px]"
+          style={{ background: value === w.n ? C.cyan : C.panel2, color: value === w.n ? C.onAccent : C.muted }}>
+          {w.date}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function SiteDetail({ site, onBack, onPreviewClient, onGoToIngest, onUpdateTrades, onUpdateNote, onAddMedia, onRemoveMedia, onUpdateListingDescription, cloudSync, onExport }) {
   const weeks = site._weeks;
   const [selected, setSelected] = useState(() =>
@@ -1365,6 +1684,9 @@ function SiteDetail({ site, onBack, onPreviewClient, onGoToIngest, onUpdateTrade
 
       {site.mode === "realEstate" ? (
         <RealEstateBody site={site} onGoToIngest={onGoToIngest} onUpdateDescription={onUpdateListingDescription} />
+      ) : site.mode === "oneTime" ? (
+        <OneTimeBody site={site} onGoToIngest={onGoToIngest} onUpdateNote={onUpdateNote}
+          onAddMedia={onAddMedia} onRemoveMedia={onRemoveMedia} />
       ) : weeks.length === 0 ? (
         <div className="rounded-xl p-8 text-center font-body text-sm flex flex-col items-center gap-3" style={{ background: C.panel, border: `1px solid ${C.line}`, color: C.muted }}>
           <Satellite size={20} color={C.faint} />
@@ -1381,11 +1703,10 @@ function SiteDetail({ site, onBack, onPreviewClient, onGoToIngest, onUpdateTrade
             <FlightLogStrip weeks={weeks} selected={selected} onToggle={toggle} />
           </div>
           {selected.length < 2 ? (
-            <div className="rounded-xl p-8 text-center font-body text-sm" style={{ background: C.panel, border: `1px solid ${C.line}`, color: C.muted }}>
-              {weeks.length === 1
+            <SingleFlightView site={site} week={weekA}
+              note={weeks.length === 1
                 ? "One capture logged so far. Add another flight to unlock comparisons."
-                : "Select one more capture on the flight log to build a comparison."}
-            </div>
+                : "Select one more capture on the flight log to build a comparison."} />
           ) : (
             <MediaWorkspace site={site} weekA={weekA} weekB={weekB} />
           )}
@@ -1593,24 +1914,38 @@ function StepRow({ step }) {
   );
 }
 
-function ReceivingEngine({ sites, onIngested, onIngestedListing, onOpenSite, onGoToAdmin }) {
-  // received: { id, file, name, preview, meta }  (preview = small object URL thumbnail)
+const NEW_PROJECT = "__new__";
+const FILE_ROLES = [
+  { id: "photo", label: "Photo" },
+  { id: "ortho", label: "Orthomosaic" },
+  { id: "panorama", label: "Panorama" },
+];
+const TYPE_ICON = { "Residential listing": "Home", "Land / grading": "TreePine", "Industrial / warehouse": "Warehouse" };
+
+function ReceivingEngine({ sites, onIngested, onIngestedListing, onCreateProject, onOpenSite }) {
+  // received: { id, file, name, preview, meta, role }  (preview = small object URL thumbnail)
   const [received, setReceived] = useState([]);
   const [reading, setReading] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [rejected, setRejected] = useState(null);  // note about files that can't be used
   const [gpsMatch, setGpsMatch] = useState(null); // result of matchSiteByGps
-  const [siteId, setSiteId] = useState(null);
+  const [siteId, setSiteId] = useState(null);     // a project id, NEW_PROJECT, or null
+  const [newProject, setNewProject] = useState({ kind: "oneTime", name: "", client: "", address: "", type: "Other" });
   const [steps, setSteps] = useState(null);       // null until "Process batch"
-  const [processed, setProcessed] = useState(null); // { photos, summary }
+  const [processed, setProcessed] = useState(null); // { photos, media, summary, prior, target, isNew }
   const [running, setRunning] = useState(false);
   const [tradesOnSite, setTradesOnSite] = useState([]);
+  const [clientNote, setClientNote] = useState("");
   const [captureDate, setCaptureDate] = useState(() => new Date().toISOString().slice(0, 10));
   const cancelRef = useRef(false);
   const todayIso = new Date().toISOString().slice(0, 10);
 
-  const site = sites.find((s) => s.id === siteId);
-  const isRealEstate = site?.mode === "realEstate";
+  const isNew = siteId === NEW_PROJECT;
+  const site = isNew ? null : sites.find((s) => s.id === siteId);
+  const targetMode = isNew ? newProject.kind : normalizeMode(site?.mode);
+  const isRealEstate = targetMode === "realEstate";
   const withGps = received.filter((r) => hasGps(r.meta)).length;
+  const ready = received.length > 0 && (isNew ? !!newProject.name.trim() : !!site);
 
   const receivedRef = useRef(received);
   receivedRef.current = received;
@@ -1620,96 +1955,138 @@ function ReceivingEngine({ sites, onIngested, onIngestedListing, onOpenSite, onG
   }, []);
 
   const handleFiles = async (fileList) => {
-    if (!sites.length) return;
-    const all = Array.from(fileList);
+    const all = Array.from(fileList || []);
     const files = all.filter((f) => /^image\/(jpeg|png|webp)$/.test(f.type));
+    const tiffs = all.filter((f) => /\.tiff?$/i.test(f.name) || f.type === "image/tiff").length;
+    const other = all.length - files.length - tiffs;
+    setRejected(tiffs || other
+      ? [tiffs && `${tiffs} GeoTIFF file${tiffs > 1 ? "s" : ""} skipped: browsers can't display GeoTIFF, so export the orthomosaic as JPG or PNG.`,
+         other && `${other} file${other > 1 ? "s" : ""} skipped: only JPG, PNG and WebP images can be received here.`].filter(Boolean).join(" ")
+      : null);
     if (!files.length) return;
     setReading(true);
     const seed = Date.now();
-    const entries = await Promise.all(files.map(async (file, i) => ({
-      id: `batch-${seed}-${i}`,
-      file,
-      name: file.name,
-      preview: URL.createObjectURL(file),
-      meta: await readFileMeta(file),
-    })));
+    const entries = await Promise.all(files.map(async (file, i) => {
+      const meta = await readFileMeta(file);
+      return { id: `batch-${seed}-${i}`, file, name: file.name, preview: URL.createObjectURL(file), meta, role: guessFileRole(file, meta) };
+    }));
     const next = [...received, ...entries];
     setReceived(next);
     setReading(false);
 
     const match = matchSiteByGps(next.map((r) => r.meta), sites);
     setGpsMatch(match);
-    setSiteId(match.matched ? match.best.site.id : null);
+    if (match.matched) setSiteId(match.best.site.id);
+    else if (!siteId) setSiteId(NEW_PROJECT);
     const dates = next.map((r) => r.meta.takenAt).filter(Boolean).sort();
     if (dates.length) setCaptureDate(dates[0].slice(0, 10));
     setSteps(null); setProcessed(null);
   };
 
+  const setRole = (id, role) => setReceived((prev) => prev.map((r) => (r.id === id ? { ...r, role } : r)));
+  const removeFile = (id) => setReceived((prev) => {
+    const gone = prev.find((r) => r.id === id);
+    if (gone?.preview) URL.revokeObjectURL(gone.preview);
+    return prev.filter((r) => r.id !== id);
+  });
+
   const clearBatch = () => {
     received.forEach((r) => r.preview && URL.revokeObjectURL(r.preview));
-    setReceived([]); setGpsMatch(null); setSiteId(null); setSteps(null); setProcessed(null);
-    setTradesOnSite([]); setCaptureDate(new Date().toISOString().slice(0, 10));
+    setReceived([]); setGpsMatch(null); setSiteId(null); setSteps(null); setProcessed(null); setRejected(null);
+    setTradesOnSite([]); setClientNote(""); setCaptureDate(new Date().toISOString().slice(0, 10));
+    setNewProject({ kind: "oneTime", name: "", client: "", address: "", type: "Other" });
   };
 
   const setStep = (i, patch) => setSteps((prev) => prev.map((s, k) => (k === i ? { ...s, ...patch } : s)));
 
   // Runs the real work, one step at a time, and reports what each step found.
   const begin = async () => {
-    if (!site) return;
+    if (!ready) return;
     cancelRef.current = false;
     setRunning(true);
-    const prior = isRealEstate ? null : priorFlight(site, captureDate);
+    const centre = batchCentre(received.map((r) => r.meta));
+    const target = isNew
+      ? makeNewProject({
+          name: newProject.name.trim(), client: newProject.client.trim() || "Unassigned", address: newProject.address.trim(),
+          type: newProject.type, iconKey: TYPE_ICON[newProject.type] || "Building2", mode: newProject.kind,
+          lat: centre?.lat, lon: centre?.lon,
+        }, sites.map((s) => s.id))
+      : site;
+    const mode = normalizeMode(target.mode);
+    const compares = mode === "construction";
+    const prior = compares ? priorFlight(target, captureDate) : null;
     const total = received.length;
     const plan = [
-      { key: "meta", label: "Read GPS and camera data from each photo", icon: Compass,
-        state: STEP_STATE.done, detail: `${withGps} of ${total} photos have GPS` },
+      { key: "meta", label: "Read location and camera data", icon: Compass, state: STEP_STATE.done,
+        detail: withGps
+          ? `${withGps} of ${total} files carry GPS`
+          : "No GPS in these files. That's fine: nothing below needs it." },
       { key: "match", label: isRealEstate ? "Match the batch to the listing" : "Match the batch to the project", icon: MapPin,
         state: STEP_STATE.done,
-        detail: gpsMatch?.matched && gpsMatch.best.site.id === site.id
-          ? `Photos centred ${formatDistance(gpsMatch.best.distanceM)} from the ${site.name} map pin`
-          : `Assigned by hand to ${site.name}` },
+        detail: isNew
+          ? `New ${MODE_LABEL[mode].toLowerCase()} project: ${target.name}` + (centre ? " (map pin set from the photos' GPS)" : "")
+          : gpsMatch?.matched && gpsMatch.best.site.id === target.id
+            ? `Photos centred ${formatDistance(gpsMatch.best.distanceM)} from the ${target.name} map pin`
+            : `Assigned by hand to ${target.name}` },
       { key: "copies", label: "Make web-size copies", icon: Images, state: STEP_STATE.pending, detail: null },
     ];
-    if (!isRealEstate) {
+    if (compares) {
       plan.push({ key: "align", label: prior ? `Line up with matching photos from W${prior.n} (${prior.date})` : "Line up with the previous flight",
         icon: SlidersHorizontal, state: STEP_STATE.pending, detail: null });
       plan.push({ key: "change", label: "Measure what changed", icon: TrendingUp, state: STEP_STATE.pending, detail: null });
     }
     setSteps(plan);
 
-    // Web-size copies (2048 px). These are what the app keeps and shows.
+    // Web-size copies: photos at 2048 px, orthomosaics and panoramas up to 4096 px.
+    // These are what the app keeps and shows.
     const copiesIdx = 2;
     setStep(copiesIdx, { state: STEP_STATE.active, detail: `0 of ${total}` });
-    const photos = [];
+    const photos = [], media = [];
     for (let i = 0; i < total; i++) {
       if (cancelRef.current) return;
       const r = received[i];
+      const role = isRealEstate ? "photo" : r.role;
       let copy;
-      try { copy = await makeWorkingCopy(r.file); }
+      try { copy = role === "photo" ? await makeWorkingCopy(r.file) : await makeWorkingCopy(r.file, 4096, 0.85); }
       catch { continue; }
-      const m = r.meta || {};
-      photos.push({
-        id: `${site.id}-${isRealEstate ? "listing" : "cap"}-${Date.now()}-${i}`,
-        dataUrl: copy.dataUrl,
-        name: r.name,
-        ...(hasGps(m) ? { lat: m.lat, lon: m.lon } : {}),
-        ...(Number.isFinite(m.altitude) ? { altitude: m.altitude } : {}),
-        ...(Number.isFinite(m.relAltitude) ? { relAltitude: m.relAltitude } : {}),
-        ...(Number.isFinite(m.gimbalYaw) ? { gimbalYaw: m.gimbalYaw } : {}),
-        ...(Number.isFinite(m.gimbalPitch) ? { gimbalPitch: m.gimbalPitch } : {}),
-        ...(m.takenAt ? { takenAt: m.takenAt } : {}),
-      });
+      if (role === "photo") {
+        const m = r.meta || {};
+        photos.push({
+          id: `${target.id}-${isRealEstate ? "listing" : "cap"}-${Date.now()}-${i}`,
+          dataUrl: copy.dataUrl,
+          name: r.name,
+          ...(hasGps(m) ? { lat: m.lat, lon: m.lon } : {}),
+          ...(Number.isFinite(m.altitude) ? { altitude: m.altitude } : {}),
+          ...(Number.isFinite(m.relAltitude) ? { relAltitude: m.relAltitude } : {}),
+          ...(Number.isFinite(m.gimbalYaw) ? { gimbalYaw: m.gimbalYaw } : {}),
+          ...(Number.isFinite(m.gimbalPitch) ? { gimbalPitch: m.gimbalPitch } : {}),
+          ...(m.takenAt ? { takenAt: m.takenAt } : {}),
+        });
+      } else {
+        media.push({ id: `${target.id}-${role}-${Date.now()}-${i}`, type: role, url: copy.dataUrl, name: r.name, width: copy.width, height: copy.height });
+      }
       setStep(copiesIdx, { detail: `${i + 1} of ${total}` });
     }
-    const skippedCopies = total - photos.length;
-    setStep(copiesIdx, { state: STEP_STATE.done, detail: `${photos.length} photos ready` + (skippedCopies ? `, ${skippedCopies} couldn't be read` : "") });
+    const skippedCopies = total - photos.length - media.length;
+    const orthoCount = media.filter((m) => m.type === "ortho").length;
+    const panoCount = media.length - orthoCount;
+    setStep(copiesIdx, {
+      state: STEP_STATE.done,
+      detail: [`${photos.length} photo${photos.length === 1 ? "" : "s"}`,
+        orthoCount && `${orthoCount} orthomosaic${orthoCount > 1 ? "s" : ""}`,
+        panoCount && `${panoCount} panorama${panoCount > 1 ? "s" : ""}`].filter(Boolean).join(", ") + " ready"
+        + (skippedCopies ? `, ${skippedCopies} couldn't be read` : ""),
+    });
 
     let summary = null;
-    if (!isRealEstate) {
+    if (compares) {
       const alignIdx = 3, changeIdx = 4;
       if (!prior) {
         setStep(alignIdx, { state: STEP_STATE.skipped, detail: "No earlier flight on this project to compare with" });
         setStep(changeIdx, { state: STEP_STATE.skipped, detail: "This flight becomes the baseline" });
+      } else if (!photos.length) {
+        setStep(alignIdx, { state: STEP_STATE.skipped, detail: "No loose photos in this batch. Orthomosaics are lined up on the Ortho tab instead." });
+        setStep(changeIdx, { state: STEP_STATE.skipped, detail: "No photo change figure for this flight" });
       } else {
         setStep(alignIdx, { state: STEP_STATE.active, detail: "Pairing photos taken from the same spot…" });
         const pairs = await pairWeekPhotos(prior, { photos });
@@ -1721,9 +2098,9 @@ function ReceivingEngine({ sites, onIngested, onIngestedListing, onOpenSite, onG
           const { a, b } = pairs[k];
           let r = null;
           try { r = await compareImages(a.dataUrl, b.dataUrl); } catch { r = null; }
-          const target = photos.find((p) => p.id === b.id);
-          if (target) {
-            target.compare = {
+          const t = photos.find((p) => p.id === b.id);
+          if (t) {
+            t.compare = {
               flightId: prior.id || null,
               photoId: a.id,
               aligned: !!(r && r.aligned),
@@ -1739,7 +2116,7 @@ function ReceivingEngine({ sites, onIngested, onIngestedListing, onOpenSite, onG
           state: STEP_STATE.done,
           detail: pairs.length
             ? `${alignedCount} of ${pairs.length} pairs lined up` +
-              (how === "gps" ? " (paired by GPS)" : how === "look" ? " (paired by appearance, no GPS)" : "") +
+              (how === "gps" ? " (paired by GPS)" : how === "look" ? " (paired by appearance)" : "") +
               (unpaired > 0 ? `; ${unpaired} photos had no match in W${prior.n}` : "")
             : `None of these photos were taken from the same spot as W${prior.n}'s`,
         });
@@ -1752,33 +2129,41 @@ function ReceivingEngine({ sites, onIngested, onIngestedListing, onOpenSite, onG
         });
       }
     }
-    setProcessed({ photos, summary, prior });
+    setProcessed({ photos, media, summary, prior, target, isNew, mode });
     setRunning(false);
   };
 
   const finish = () => {
-    if (!processed || !processed.photos.length) return;
+    if (!processed || !(processed.photos.length || processed.media.length)) return;
+    const { target, mode } = processed;
     const displayDate = formatShortDate(new Date(`${captureDate}T00:00:00`));
-    if (isRealEstate) {
-      onIngestedListing(site.id, { photos: processed.photos, capturedDate: displayDate });
+    if (processed.isNew) onCreateProject(target);
+    if (mode === "realEstate") {
+      onIngestedListing(target.id, { photos: processed.photos, capturedDate: displayDate });
     } else {
-      onIngested(site.id, {
-        id: generateFlightId(site.id),
+      const note = clientNote.trim();
+      onIngested(target.id, {
+        id: generateFlightId(target.id),
         n: 0, // recomputed from capturedAt by renumberWeeksByDate in App()
         date: displayDate,
         capturedAt: captureDate,
         real: true,
-        dataUrl: processed.photos[0].dataUrl,
-        sourceCount: processed.photos.length,
-        trades: tradesOnSite,
+        dataUrl: processed.photos[0]?.dataUrl || processed.media[0]?.url,
+        sourceCount: processed.photos.length + processed.media.length,
+        trades: mode === "construction" ? tradesOnSite : [],
         photos: processed.photos,
+        media: processed.media,
+        ...(note ? { note, noteMode: "manual" } : {}),
       });
     }
     clearBatch();
-    onOpenSite(site.id);
+    onOpenSite(target.id);
   };
 
   const done = !!processed && !running;
+  const doneMode = processed?.mode;
+  const field = "w-full mt-1.5 rounded-lg px-3 py-2 font-body text-sm outline-none";
+  const label = "font-mono text-[10px] uppercase tracking-widest block mt-3";
 
   return (
     <div>
@@ -1788,26 +2173,13 @@ function ReceivingEngine({ sites, onIngested, onIngestedListing, onOpenSite, onG
           <h1 className="font-display text-2xl font-semibold" style={{ color: C.text }}>Receiving engine</h1>
         </div>
         <p className="font-body text-sm" style={{ color: C.muted }}>
-          Drop the photos from the Air 3S SD card. The engine reads each photo's GPS to find the project, keeps
-          web-size copies, lines each photo up with the one taken from the same spot on the previous flight, and
-          measures what changed. Orthomosaics from your mapping software can be attached to a flight on its project page.
+          Drop everything from one flight: the drone photos, plus any orthomosaic or panorama you exported (JPG or PNG).
+          Pick the client's project, or start a new one right here for a one-time job. GPS in the photos is used to find
+          the project when it's there, but nothing needs it.
         </p>
       </div>
 
-      {sites.length === 0 ? (
-        <div className="rounded-xl p-10 flex flex-col items-center justify-center text-center gap-3"
-          style={{ background: C.panel, border: `1px dashed ${C.line}` }}>
-          <Settings size={22} color={C.faint} />
-          <div className="font-body text-sm" style={{ color: C.text }}>No projects set up yet</div>
-          <div className="font-mono text-[11px] max-w-xs" style={{ color: C.faint }}>
-            Create a project in Admin controls before receiving flight imagery for it.
-          </div>
-          <button onClick={onGoToAdmin} className="btn-modern mt-2 px-4 py-2 rounded-lg font-body text-xs font-medium"
-            style={{ background: C.cyan, color: "#FFFFFF" }}>
-            Go to Admin controls
-          </button>
-        </div>
-      ) : received.length === 0 && (
+      {received.length === 0 && (
         <div onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
           onDragLeave={() => setDragOver(false)}
           onDrop={(e) => { e.preventDefault(); setDragOver(false); handleFiles(e.dataTransfer.files); }}
@@ -1816,13 +2188,21 @@ function ReceivingEngine({ sites, onIngested, onIngestedListing, onOpenSite, onG
           <div className="w-14 h-14 rounded-full flex items-center justify-center" style={{ background: C.panel2 }}>
             {reading ? <Loader2 size={22} className="animate-spin" color={C.cyan} /> : <Plane size={22} color={C.cyan} />}
           </div>
-          <div className="font-body text-sm" style={{ color: C.text }}>{reading ? "Reading photo data…" : "Drop a batch of flight photos here"}</div>
-          <div className="font-mono text-[11px]" style={{ color: C.faint }}>JPEG straight from the drone keeps its GPS · any number of files</div>
+          <div className="font-body text-sm" style={{ color: C.text }}>{reading ? "Reading photo data…" : "Drop a flight's photos and exports here"}</div>
+          <div className="font-mono text-[11px]" style={{ color: C.faint }}>JPG, PNG or WebP · any number of files · one photo is enough</div>
           <label className="btn-modern mt-2 px-4 py-2 rounded-lg font-body text-xs cursor-pointer flex items-center gap-2"
             style={{ background: C.panel2, color: C.cyan, border: `1px solid ${C.cyanDim}` }}>
             <ImagePlus size={13} /> Choose files
-            <input type="file" accept="image/jpeg,image/png,image/webp" multiple className="hidden" onChange={(e) => handleFiles(e.target.files)} />
+            <input type="file" accept="image/jpeg,image/png,image/webp,.tif,.tiff" multiple className="hidden"
+              onChange={(e) => { handleFiles(e.target.files); e.target.value = ""; }} />
           </label>
+        </div>
+      )}
+
+      {rejected && (
+        <div className="mt-3 mb-3 flex items-start gap-2 px-3.5 py-2.5 rounded-xl font-body text-xs"
+          style={{ background: "#FFF7E6", border: "1px solid #F2C46D", color: "#7A5300" }}>
+          <AlertCircle size={14} className="shrink-0 mt-0.5" /> <span>{rejected}</span>
         </div>
       )}
 
@@ -1833,38 +2213,60 @@ function ReceivingEngine({ sites, onIngested, onIngestedListing, onOpenSite, onG
             <div className="flex items-center gap-2">
               <Images size={15} color={C.cyan} />
               <span className="font-body text-sm" style={{ color: C.text }}>
-                {received.length} photos received · {withGps} with GPS
+                {received.length} file{received.length === 1 ? "" : "s"} received{withGps ? ` · ${withGps} with GPS` : ""}
               </span>
             </div>
             {!steps && (
-              <button onClick={clearBatch} className="font-mono text-[10px] uppercase tracking-wide" style={{ color: C.faint }}>
-                Clear batch
-              </button>
+              <div className="flex items-center gap-3">
+                <label className="font-mono text-[10px] uppercase tracking-wide cursor-pointer" style={{ color: C.cyan }}>
+                  Add more
+                  <input type="file" accept="image/jpeg,image/png,image/webp,.tif,.tiff" multiple className="hidden"
+                    onChange={(e) => { handleFiles(e.target.files); e.target.value = ""; }} />
+                </label>
+                <button onClick={clearBatch} className="font-mono text-[10px] uppercase tracking-wide" style={{ color: C.faint }}>
+                  Clear batch
+                </button>
+              </div>
             )}
           </div>
 
           <div className="rounded-xl p-4 mb-4 overflow-x-auto" style={{ background: C.panel, border: `1px solid ${C.line}` }}>
             <div className="flex gap-3">
               {received.map((r) => (
-                <div key={r.id} className="shrink-0 w-28 rounded-lg overflow-hidden" style={{ border: `1px solid ${C.line}`, background: C.panel2 }}>
-                  <div className="w-full" style={{ aspectRatio: "4/3" }}>
+                <div key={r.id} className="shrink-0 w-32 rounded-lg overflow-hidden" style={{ border: `1px solid ${C.line}`, background: C.panel2 }}>
+                  <div className="relative w-full" style={{ aspectRatio: "4/3" }}>
                     <img src={r.preview} className="w-full h-full object-cover" loading="lazy" />
+                    {!steps && (
+                      <button onClick={() => removeFile(r.id)} className="absolute top-1 right-1 rounded-full p-0.5"
+                        style={{ background: "rgba(10,14,20,0.6)" }} aria-label={`Remove ${r.name}`}>
+                        <X size={10} color="#fff" />
+                      </button>
+                    )}
                   </div>
                   <div className="p-1.5 font-mono text-[8.5px] leading-tight" style={{ color: C.faint }}>
-                    {hasGps(r.meta) ? (
-                      <>
-                        <div>{r.meta.lat.toFixed(5)}, {r.meta.lon.toFixed(5)}</div>
-                        <div>
-                          {Number.isFinite(r.meta.relAltitude) ? `${Math.round(r.meta.relAltitude * 3.28084)} ft above takeoff` : "Height unknown"}
-                        </div>
-                      </>
-                    ) : (
-                      <div>No GPS in this file</div>
+                    {!isRealEstate && (
+                      <select value={r.role} disabled={!!steps} onChange={(e) => setRole(r.id, e.target.value)}
+                        aria-label={`What ${r.name} is`}
+                        className="w-full mb-1 rounded px-1 py-0.5 font-mono text-[9.5px] outline-none" style={inputStyle}>
+                        {FILE_ROLES.map((f) => <option key={f.id} value={f.id}>{f.label}</option>)}
+                      </select>
                     )}
+                    <div className="truncate" title={r.name}>{r.name}</div>
+                    {hasGps(r.meta) ? (
+                      <div>{r.meta.lat.toFixed(5)}, {r.meta.lon.toFixed(5)}
+                        {Number.isFinite(r.meta.relAltitude) ? ` · ${Math.round(r.meta.relAltitude * 3.28084)} ft` : ""}</div>
+                    ) : r.meta.takenAt ? (
+                      <div>{r.meta.takenAt.replace("T", " ").slice(0, 16)}</div>
+                    ) : null}
                   </div>
                 </div>
               ))}
             </div>
+            {!isRealEstate && (
+              <div className="font-mono text-[10px] mt-3" style={{ color: C.faint }}>
+                Set what each file is. Orthomosaics and panoramas are kept at higher resolution and shown as the site's main image.
+              </div>
+            )}
           </div>
 
           {!steps && (
@@ -1880,41 +2282,100 @@ function ReceivingEngine({ sites, onIngested, onIngestedListing, onOpenSite, onG
                   </>
                 ) : (
                   <>
-                    <AlertCircle size={14} color={C.orange} />
-                    <span className="font-body text-sm" style={{ color: C.text }}>
+                    <Compass size={14} color={C.faint} />
+                    <span className="font-body text-sm" style={{ color: C.muted }}>
                       {!gpsMatch?.centre
-                        ? "These files have no GPS data, so pick the project below."
+                        ? "No GPS in these files, so choose the project, or start a new one."
                         : gpsMatch.best
-                          ? `No project pin near these photos (closest is ${gpsMatch.best.site.name}, ${formatDistance(gpsMatch.best.distanceM)} away). Pick the project below.`
-                          : "No project has a map pin to match against yet. Pick the project below, and add a pin in Admin controls."}
+                          ? `No project pin near these photos (closest is ${gpsMatch.best.site.name}, ${formatDistance(gpsMatch.best.distanceM)} away). Choose the project, or start a new one.`
+                          : "No existing project has a map pin to match against. Choose the project, or start a new one."}
                     </span>
                   </>
                 )}
               </div>
               <label className="font-mono text-[10px] uppercase tracking-widest" style={{ color: C.faint }}>
-                {gpsMatch?.matched ? "Not this project? Assign manually" : "Project"}
+                {gpsMatch?.matched ? "Not this project? Choose another" : "Project"}
               </label>
               <select value={siteId || ""} onChange={(e) => setSiteId(e.target.value || null)}
-                className="w-full mt-1.5 rounded-lg px-3 py-2 font-body text-sm outline-none"
-                style={{ background: C.panel2, color: C.text, border: `1px solid ${C.line}` }}>
+                className={field} style={{ background: C.panel2, color: C.text, border: `1px solid ${C.line}` }}>
                 <option value="">Choose a project…</option>
-                {sites.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                <option value={NEW_PROJECT}>+ New client or project</option>
+                {sites.map((s) => <option key={s.id} value={s.id}>{s.name} ({MODE_LABEL[normalizeMode(s.mode)]})</option>)}
               </select>
-              <label className="font-mono text-[10px] uppercase tracking-widest block mt-3" style={{ color: C.faint }}>Capture date</label>
+
+              {isNew && (
+                <div className="mt-3 rounded-lg p-4" style={{ background: C.panel2, border: `1px solid ${C.line}` }}>
+                  <div className="flex items-center gap-1.5 mb-3 font-body text-sm font-medium" style={{ color: C.text }}>
+                    <UserPlus size={14} color={C.cyan} /> New project
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 mb-1">
+                    {[
+                      { id: "oneTime", title: "Single visit", desc: "One capture to show and hand over" },
+                      { id: "construction", title: "Ongoing", desc: "Repeat flights, compared over time" },
+                    ].map((m) => {
+                      const on = newProject.kind === m.id;
+                      return (
+                        <button key={m.id} type="button" onClick={() => setNewProject((p) => ({ ...p, kind: m.id }))}
+                          className="rounded-lg px-3 py-2 text-left"
+                          style={{ background: on ? C.cyan : C.panel, border: `1px solid ${on ? C.cyan : C.line}` }}>
+                          <div className="font-body text-xs font-semibold" style={{ color: on ? C.onAccent : C.text }}>{m.title}</div>
+                          <div className="font-mono text-[9.5px] mt-0.5" style={{ color: on ? "rgba(255,255,255,0.85)" : C.faint }}>{m.desc}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <label className={label} style={{ color: C.faint }}>Project name</label>
+                  <input value={newProject.name} onChange={(e) => setNewProject((p) => ({ ...p, name: e.target.value }))}
+                    placeholder="e.g. Smith barn and lot" className={field} style={{ ...inputStyle, background: C.panel }} />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
+                    <div>
+                      <label className={label} style={{ color: C.faint }}>Client</label>
+                      <input value={newProject.client} onChange={(e) => setNewProject((p) => ({ ...p, client: e.target.value }))}
+                        className={field} style={{ ...inputStyle, background: C.panel }} />
+                    </div>
+                    <div>
+                      <label className={label} style={{ color: C.faint }}>Site type</label>
+                      <select value={newProject.type} onChange={(e) => setNewProject((p) => ({ ...p, type: e.target.value }))}
+                        className={field} style={{ ...inputStyle, background: C.panel }}>
+                        {TYPE_PRESETS.map((t) => <option key={t} value={t}>{t}</option>)}
+                      </select>
+                    </div>
+                  </div>
+                  <label className={label} style={{ color: C.faint }}>Address</label>
+                  <input value={newProject.address} onChange={(e) => setNewProject((p) => ({ ...p, address: e.target.value }))}
+                    className={field} style={{ ...inputStyle, background: C.panel }} />
+                  <div className="font-mono text-[10px] mt-2" style={{ color: C.faint }}>
+                    {withGps
+                      ? "The map pin is set from the photos' GPS."
+                      : "No map pin needed. You can add one later in Admin controls."}
+                    {" "}An access code for the client is made automatically.
+                  </div>
+                </div>
+              )}
+              {site && targetMode === "oneTime" && site._weeks.length > 0 && (
+                <div className="font-mono text-[10px] mt-2" style={{ color: C.faint }}>
+                  {site.name} already has a capture from {site._weeks[site._weeks.length - 1].date}. This one is added as another
+                  visit; the client can pick between visits.
+                </div>
+              )}
+
+              <label className={label} style={{ color: C.faint }}>Capture date</label>
               <input type="date" value={captureDate} max={todayIso}
                 onChange={(e) => setCaptureDate(e.target.value)}
-                className="w-full mt-1.5 rounded-lg px-3 py-2 font-body text-sm outline-none"
-                style={{ background: C.panel2, color: C.text, border: `1px solid ${C.line}` }} />
+                className={field} style={{ background: C.panel2, color: C.text, border: `1px solid ${C.line}` }} />
               <div className="font-mono text-[10px] mt-1.5" style={{ color: C.faint }}>
                 {received.some((r) => r.meta.takenAt)
                   ? "Taken from the photos' own capture time. Change it only if the drone's clock was wrong."
-                  : "These files don't carry a capture time, so this defaults to today. Set the real flight date to keep the history in order."}
+                  : "These files don't carry a capture time, so this defaults to today. Set the real flight date if it was another day."}
               </div>
-              <button onClick={begin} disabled={!site}
+              <button onClick={begin} disabled={!ready}
                 className="btn-modern w-full mt-4 py-3 rounded-lg font-body text-sm font-medium flex items-center justify-center gap-2"
-                style={{ background: site ? C.cyan : C.line, color: C.onAccent, boxShadow: site ? "0 8px 24px -8px rgba(28,100,214,0.4)" : "none", cursor: site ? "pointer" : "not-allowed" }}>
+                style={{ background: ready ? C.cyan : C.line, color: C.onAccent, boxShadow: ready ? "0 8px 24px -8px rgba(28,100,214,0.4)" : "none", cursor: ready ? "pointer" : "not-allowed" }}>
                 <Upload size={15} /> Process batch
               </button>
+              {isNew && !newProject.name.trim() && (
+                <div className="font-mono text-[10px] mt-2 text-center" style={{ color: C.faint }}>Give the new project a name to continue.</div>
+              )}
             </div>
           )}
 
@@ -1931,18 +2392,20 @@ function ReceivingEngine({ sites, onIngested, onIngestedListing, onOpenSite, onG
               {done && (
                 <div className="fade-in-up mt-5 pt-4" style={{ borderTop: `1px solid ${C.line}` }}>
                   <div className="flex items-center gap-2 mb-3 font-body text-sm" style={{ color: C.ok }}>
-                    <CheckCircle2 size={15} /> {processed.photos.length} photos processed
+                    <CheckCircle2 size={15} /> {processed.photos.length + processed.media.length} files processed
                   </div>
                   <p className="font-mono text-[11px] mb-4" style={{ color: C.faint }}>
-                    {isRealEstate
+                    {doneMode === "realEstate"
                       ? "These photos become this listing's current aerial set, replacing any prior upload."
-                      : processed.summary
-                        ? "Each lined-up photo's change figure is saved with the flight and used in the client report."
-                        : processed.prior
-                          ? "Nothing lined up with the previous flight, so the client report won't give a change figure for this flight."
-                          : "This is the first flight on this project. The next flight will be compared against it."}
+                      : doneMode === "oneTime"
+                        ? "This capture becomes the client's site page, with a PDF report and downloads."
+                        : processed.summary
+                          ? "Each lined-up photo's change figure is saved with the flight and used in the client report."
+                          : processed.prior
+                            ? "Nothing lined up with the previous flight, so the client report won't give a change figure for this flight."
+                            : "This is the first flight on this project. The next flight will be compared against it."}
                   </p>
-                  {!isRealEstate && (
+                  {doneMode === "construction" && (
                     <div className="rounded-lg p-4 mb-4" style={{ background: C.panel2, border: `1px solid ${C.line}` }}>
                       <div className="font-mono text-[10px] uppercase tracking-widest mb-3" style={{ color: C.faint }}>
                         Trades on site this flight
@@ -1950,10 +2413,22 @@ function ReceivingEngine({ sites, onIngested, onIngestedListing, onOpenSite, onG
                       <TradesEditor trades={tradesOnSite} onChange={setTradesOnSite} />
                     </div>
                   )}
-                  <button onClick={finish} disabled={!processed.photos.length}
+                  {doneMode === "oneTime" && (
+                    <div className="rounded-lg p-4 mb-4" style={{ background: C.panel2, border: `1px solid ${C.line}` }}>
+                      <label className="font-mono text-[10px] uppercase tracking-widest" style={{ color: C.faint }}>
+                        Notes for the client (optional)
+                      </label>
+                      <textarea value={clientNote} onChange={(e) => setClientNote(e.target.value)} rows={3}
+                        placeholder="Shown at the top of their page and in the PDF. You can add or change this later."
+                        className="w-full mt-1.5 rounded-lg px-3 py-2 font-body text-xs outline-none resize-none" style={inputStyle} />
+                    </div>
+                  )}
+                  <button onClick={finish} disabled={!(processed.photos.length || processed.media.length)}
                     className="btn-modern w-full py-2.5 rounded-lg font-body text-sm font-medium"
                     style={{ background: C.cyan, color: C.onAccent }}>
-                    {isRealEstate ? "Save aerial photos" : "Add to flight log & compare"}
+                    {doneMode === "realEstate" ? "Save aerial photos"
+                      : doneMode === "oneTime" ? (processed.isNew ? "Create project & open site" : "Save capture & open site")
+                      : processed.isNew ? "Create project & add first flight" : "Add to flight log & compare"}
                   </button>
                 </div>
               )}
@@ -2090,6 +2565,38 @@ function QuickCompare() {
 /* ------------------------------------------------------------------ */
 const INK = { text: "#12161C", muted: "#5B6672", faint: "#93A0AD", line: "#E4E7EB", panel: "#F7F8FA" };
 
+// Prints the report on this page as a PDF. The report is copied to the top level of
+// the page first: inside the app it sits in containers that can cut printing to one
+// page, while on its own it runs across as many pages as it needs.
+function printReport() {
+  const src = document.getElementById("printable-report");
+  if (!src) { window.print(); return; }
+  document.getElementById("print-root")?.remove();
+  const root = document.createElement("div");
+  root.id = "print-root";
+  root.appendChild(src.cloneNode(true));
+  document.body.appendChild(root);
+  document.body.classList.add("printing");
+  const cleanup = () => {
+    root.remove();
+    document.body.classList.remove("printing");
+    window.removeEventListener("afterprint", cleanup);
+  };
+  window.addEventListener("afterprint", cleanup);
+  // Let the copied images decode before the print dialog lays out the pages.
+  const imgs = Array.from(root.querySelectorAll("img"));
+  Promise.all(imgs.map((img) => (img.decode ? img.decode().catch(() => {}) : Promise.resolve())))
+    .then(() => window.print());
+}
+
+// The Wisconsin Aerial Imagery banner that heads every PDF report.
+function ReportBanner() {
+  return (
+    <img src={reportBanner} alt="Wisconsin Aerial Imagery" className="block w-full"
+      style={{ height: "auto", maxHeight: "none", objectFit: "cover" }} />
+  );
+}
+
 function PrintableReport({ site, weekA, weekB, weeks }) {
   const hasComparison = weekA.n !== weekB.n;
   const [imgA, setImgA] = useState(null);
@@ -2162,7 +2669,7 @@ function PrintableReport({ site, weekA, weekB, weeks }) {
           This is exactly how the PDF will lay out. "Download PDF" opens your browser's print dialog — choose
           "Save as PDF" as the destination.
         </p>
-        <button onClick={() => window.print()}
+        <button onClick={printReport}
           className="btn-modern flex items-center gap-2 px-4 py-2.5 rounded-lg font-body text-sm font-medium shrink-0"
           style={{ background: C.cyan, color: C.onAccent, boxShadow: "0 8px 24px -8px rgba(28,100,214,0.4)" }}>
           <Download size={15} /> Download PDF
@@ -2170,12 +2677,10 @@ function PrintableReport({ site, weekA, weekB, weeks }) {
       </div>
 
       <div id="printable-report" className="rounded-xl overflow-hidden" style={{ background: "#FFFFFF" }}>
+        <ReportBanner />
         <div className="p-8 md:p-10">
           <div className="flex items-center justify-between mb-8">
-            <div className="flex items-center gap-2">
-              <Logo size={26} />
-              <span className="font-display text-sm font-semibold" style={{ color: INK.text }}>Wisconsin Aerial</span>
-            </div>
+            <div className="font-mono text-[10px] tracking-widest" style={{ color: INK.muted }}>WISCONSIN-AERIAL.COM</div>
             <div className="text-right">
               <div className="font-mono text-[9px] tracking-widest" style={{ color: INK.faint }}>SITE PROGRESS REPORT</div>
               <div className="font-mono text-[8px] tracking-widest mt-0.5" style={{ color: C.cyan }}>PRECISION WEEK-OVER-WEEK DOCUMENTATION</div>
@@ -2319,7 +2824,7 @@ function RealEstateReport({ site }) {
           This is exactly how the PDF will lay out. "Download PDF" opens your browser's print dialog — choose
           "Save as PDF" as the destination.
         </p>
-        <button onClick={() => window.print()}
+        <button onClick={printReport}
           className="btn-modern flex items-center gap-2 px-4 py-2.5 rounded-lg font-body text-sm font-medium shrink-0"
           style={{ background: C.cyan, color: C.onAccent, boxShadow: "0 8px 24px -8px rgba(28,100,214,0.4)" }}>
           <Download size={15} /> Download PDF
@@ -2327,12 +2832,10 @@ function RealEstateReport({ site }) {
       </div>
 
       <div id="printable-report" className="rounded-xl overflow-hidden" style={{ background: "#FFFFFF" }}>
+        <ReportBanner />
         <div className="p-8 md:p-10">
           <div className="flex items-center justify-between mb-8">
-            <div className="flex items-center gap-2">
-              <Logo size={26} />
-              <span className="font-display text-sm font-semibold" style={{ color: INK.text }}>Wisconsin Aerial</span>
-            </div>
+            <div className="font-mono text-[10px] tracking-widest" style={{ color: INK.muted }}>WISCONSIN-AERIAL.COM</div>
             <div className="text-right">
               <div className="font-mono text-[9px] tracking-widest" style={{ color: INK.faint }}>AERIAL LISTING PACKAGE</div>
               <div className="font-mono text-[8px] tracking-widest mt-0.5" style={{ color: C.cyan }}>DRAFT — VERIFY BEFORE PUBLISHING</div>
@@ -2383,6 +2886,176 @@ function RealEstateReport({ site }) {
   );
 }
 
+// The PDF for a single-visit client: the site's main image (the orthomosaic when
+// there is one), the pilot's notes, and every photo from the capture.
+function SiteCaptureReport({ site, week }) {
+  const { images, counts } = captureItems(week);
+  const hero = images[0];
+  const rest = images.slice(1);
+  const today = new Date().toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" });
+  return (
+    <div>
+      <div className="no-print flex items-center justify-between mb-4 flex-wrap gap-3">
+        <p className="font-mono text-[11px]" style={{ color: C.faint }}>
+          This is exactly how the PDF will lay out. "Download PDF" opens your browser's print dialog — choose
+          "Save as PDF" as the destination.
+        </p>
+        <button onClick={printReport}
+          className="btn-modern flex items-center gap-2 px-4 py-2.5 rounded-lg font-body text-sm font-medium shrink-0"
+          style={{ background: C.cyan, color: C.onAccent, boxShadow: "0 8px 24px -8px rgba(28,100,214,0.4)" }}>
+          <Download size={15} /> Download PDF
+        </button>
+      </div>
+
+      <div id="printable-report" className="rounded-xl overflow-hidden" style={{ background: "#FFFFFF" }}>
+        <ReportBanner />
+        <div className="p-8 md:p-10">
+          <div className="flex items-center justify-between mb-8">
+            <div className="font-mono text-[10px] tracking-widest" style={{ color: INK.muted }}>WISCONSIN-AERIAL.COM</div>
+            <div className="font-mono text-[9px] tracking-widest" style={{ color: INK.faint }}>SITE CAPTURE REPORT</div>
+          </div>
+
+          <div className="pb-6 mb-6" style={{ borderBottom: `1px solid ${INK.line}` }}>
+            <div className="font-mono text-[10px] uppercase tracking-widest mb-2" style={{ color: INK.faint }}>
+              Prepared for {site.client}
+            </div>
+            <h1 className="font-display text-2xl font-semibold mb-1" style={{ color: INK.text }}>{site.name}</h1>
+            <div className="font-mono text-xs" style={{ color: INK.muted }}>{site.address}</div>
+            <div className="font-mono text-[10px] mt-2" style={{ color: INK.faint }}>
+              Aerial capture {week.date} · Report prepared {today}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-4 gap-3 mb-6">
+            {[
+              { label: "Captured", value: week.date },
+              { label: "Photos", value: counts.photo || "—" },
+              { label: "Orthomosaic", value: counts.ortho ? "Included" : "—" },
+              { label: "Site type", value: site.type || "—" },
+            ].map((s) => (
+              <div key={s.label} className="rounded-lg p-3" style={{ background: INK.panel, border: `1px solid ${INK.line}` }}>
+                <div className="font-mono text-[8.5px] uppercase tracking-widest mb-1" style={{ color: INK.faint }}>{s.label}</div>
+                <div className="font-display text-base font-semibold" style={{ color: INK.text }}>{s.value}</div>
+              </div>
+            ))}
+          </div>
+
+          {week.note && (
+            <div className="rounded-lg p-4 mb-8" style={{ background: INK.panel, border: `1px solid ${INK.line}` }}>
+              <div className="font-mono text-[8.5px] uppercase tracking-widest mb-1.5" style={{ color: INK.faint }}>Notes from your pilot</div>
+              <p className="font-body text-xs leading-relaxed whitespace-pre-line" style={{ color: INK.text }}>{week.note}</p>
+            </div>
+          )}
+
+          {hero ? (
+            <div className="mb-8" style={{ breakInside: "avoid" }}>
+              <div className="font-display text-sm font-semibold mb-3" style={{ color: INK.text }}>
+                {hero.kind === "ortho" ? "Orthomosaic" : "Site overview"}
+              </div>
+              <img src={hero.url} className="w-full rounded-lg mb-1.5" style={{ border: `1px solid ${INK.line}` }} />
+              <div className="font-mono text-[10px]" style={{ color: INK.muted }}>
+                {hero.kind === "ortho"
+                  ? "Top-down map of the site stitched from this flight's photos in mapping software."
+                  : `${KIND_LABEL[hero.kind]} from the ${week.date} flight.`}
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-lg p-6 mb-8 text-center font-mono text-xs" style={{ background: INK.panel, color: INK.faint, border: `1px solid ${INK.line}` }}>
+              No imagery in this capture yet.
+            </div>
+          )}
+
+          {rest.length > 0 && (
+            <>
+              <div className="font-display text-sm font-semibold mb-3" style={{ color: INK.text }}>
+                More from this capture ({rest.length})
+              </div>
+              <div className="grid grid-cols-3 gap-3 mb-8">
+                {rest.map((m) => (
+                  <div key={m.id} style={{ breakInside: "avoid" }}>
+                    <img src={m.url} className="w-full rounded-lg" style={{ border: `1px solid ${INK.line}`, aspectRatio: `${W}/${H}`, objectFit: "cover" }} />
+                    {m.kind !== "photo" && (
+                      <div className="font-mono text-[8.5px] mt-1" style={{ color: INK.muted }}>{KIND_LABEL[m.kind]}</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+
+          <div className="pt-5 flex items-center justify-between flex-wrap gap-2" style={{ borderTop: `1px solid ${INK.line}` }}>
+            <span className="font-mono text-[9.5px]" style={{ color: INK.faint }}>
+              Flown &amp; processed by Wisconsin Aerial · imagery captured via DJI Air 3S
+            </span>
+            <span className="font-mono text-[9.5px]" style={{ color: INK.faint }}>Aerial reference only, not a survey</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// What a single-visit client sees: their site from this capture, the pilot's notes,
+// downloads, and the PDF.
+function OneTimeClientBody({ site, tab, setTab }) {
+  const weeks = site._weeks;
+  const [visitN, setVisitN] = useState(weeks.length ? weeks[weeks.length - 1].n : null);
+  const week = weeks.find((w) => w.n === visitN) || weeks[weeks.length - 1];
+  if (!week) {
+    return (
+      <div className="no-print rounded-xl p-10 text-center font-body text-sm flex flex-col items-center gap-2" style={{ background: C.panel, border: `1px solid ${C.line}`, color: C.muted }}>
+        <Satellite size={20} color={C.faint} />
+        Your site imagery is being prepared. Check back soon.
+      </div>
+    );
+  }
+  const { counts } = captureItems(week);
+  return (
+    <>
+      <div className="no-print grid grid-cols-2 md:grid-cols-4 gap-3 mb-8">
+        <ClientStat icon={Calendar} label="Captured" value={week.date} />
+        <ClientStat icon={ImageIcon} label="Photos" value={counts.photo || "—"} />
+        <ClientStat icon={Layers} label="Orthomosaic" value={counts.ortho ? "Included" : "—"} tone={counts.ortho ? "ok" : "muted"} />
+        <ClientStat icon={Building2} label="Site type" value={site.type || "—"} />
+      </div>
+
+      {weeks.length > 1 && <VisitPicker weeks={weeks} value={week.n} onChange={setVisitN} />}
+
+      <div className="no-print flex items-center gap-2 mb-5 rounded-lg p-1 w-fit" style={{ background: C.panel2, border: `1px solid ${C.line}` }}>
+        {[
+          { id: "interactive", label: "Site view", icon: Maximize2 },
+          { id: "pdf", label: "PDF report", icon: FileText },
+        ].map((t) => (
+          <button key={t.id} onClick={() => setTab(t.id)}
+            className="btn-modern flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-body"
+            style={{ background: tab === t.id ? C.cyan : "transparent", color: tab === t.id ? "#FFFFFF" : C.muted, fontWeight: tab === t.id ? 600 : 400 }}>
+            <t.icon size={13} /> {t.label}
+          </button>
+        ))}
+      </div>
+
+      {tab === "interactive" ? (
+        <div className="no-print">
+          {week.note && (
+            <div className="rounded-xl p-4 mb-5" style={{ background: C.panel, border: `1px solid ${C.line}` }}>
+              <div className="flex items-center gap-1.5 mb-1.5 font-mono text-[9px] uppercase tracking-widest" style={{ color: C.faint }}>
+                <ScrollText size={11} /> Notes from your pilot
+              </div>
+              <p className="font-body text-sm leading-relaxed whitespace-pre-line" style={{ color: C.text }}>{week.note}</p>
+            </div>
+          )}
+          <CaptureViewer site={site} week={week} emptyText="Your site imagery is being prepared. Check back soon." />
+          <p className="font-mono text-[10px] mt-3" style={{ color: C.faint }}>
+            Click any image to view it full screen, zoom in, or download it.
+          </p>
+        </div>
+      ) : (
+        <SiteCaptureReport site={site} week={week} />
+      )}
+    </>
+  );
+}
+
 function ClientPortal({ site, mode, onExitPreview, initialTab = "interactive" }) {
   const weeks = site._weeks;
   const [selected, setSelected] = useState(() =>
@@ -2392,7 +3065,7 @@ function ClientPortal({ site, mode, onExitPreview, initialTab = "interactive" })
   const [tab, setTab] = useState(initialTab);
 
   useEffect(() => {
-    if (weeks.length < 2) return;
+    if (weeks.length < 2 || normalizeMode(site.mode) !== "construction") return;
     let cancelled = false;
     setLatestPct(undefined);
     (async () => {
@@ -2441,7 +3114,9 @@ function ClientPortal({ site, mode, onExitPreview, initialTab = "interactive" })
             <Logo size={30} />
             <span className="font-display text-sm font-semibold" style={{ color: C.text }}>Wisconsin Aerial</span>
             <span className="font-mono text-[9px] tracking-widest ml-1" style={{ color: C.faint }}>CLIENT DASHBOARD</span>
-            <span className="font-mono text-[9px] tracking-widest" style={{ color: C.cyan }}>· PRECISION WEEK-OVER-WEEK DOCUMENTATION</span>
+            <span className="font-mono text-[9px] tracking-widest" style={{ color: C.cyan }}>
+              · {site.mode === "oneTime" ? "AERIAL SITE CAPTURE" : site.mode === "realEstate" ? "AERIAL LISTING PHOTOS" : "PRECISION WEEK-OVER-WEEK DOCUMENTATION"}
+            </span>
           </div>
           <div className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-widest mb-2" style={{ color: C.faint }}>
             Prepared for {site.client}
@@ -2503,6 +3178,8 @@ function ClientPortal({ site, mode, onExitPreview, initialTab = "interactive" })
               <RealEstateReport site={site} />
             )}
           </>
+        ) : site.mode === "oneTime" ? (
+          <OneTimeClientBody site={site} tab={tab} setTab={setTab} />
         ) : (
           <>
         <div className="no-print grid grid-cols-2 md:grid-cols-4 gap-3 mb-8">
@@ -2543,7 +3220,7 @@ function ClientPortal({ site, mode, onExitPreview, initialTab = "interactive" })
 
             {tab === "interactive" && selected.length < 2 ? (
               <div className="no-print">
-                <SingleFlightView week={weekA}
+                <SingleFlightView site={site} week={weekA}
                   note={weeks.length === 1 ? "Only one capture so far. Comparisons will appear after the next flight." : "Select a second capture on the flight log to compare the two."} />
               </div>
             ) : tab === "interactive" ? (
@@ -2841,7 +3518,7 @@ function FormField({ label, children }) {
 const inputStyle = { background: C.panel2, color: C.text, border: `1px solid ${C.line}` };
 
 function ProjectForm({ mode, initial, onCancel, onSave, onDelete }) {
-  const [projectMode, setProjectMode] = useState(initial?.mode === "realEstate" ? "realEstate" : "construction");
+  const [projectMode, setProjectMode] = useState(normalizeMode(initial?.mode));
   const [name, setName] = useState(initial?.name || "");
   const [client, setClient] = useState(initial?.client || "");
   const [address, setAddress] = useState(initial?.address || "");
@@ -2890,42 +3567,40 @@ function ProjectForm({ mode, initial, onCancel, onSave, onDelete }) {
               {mode === "create" ? "New project" : "Edit project"}
             </h3>
             {mode === "edit" && (
-              <Badge tone={projectMode === "realEstate" ? "cyan" : "muted"}>
-                {projectMode === "realEstate" ? "Real estate" : "Construction"}
-              </Badge>
+              <Badge tone={projectMode === "construction" ? "muted" : "cyan"}>{MODE_LABEL[projectMode]}</Badge>
             )}
           </div>
           <button type="button" onClick={onCancel}><X size={16} color={C.faint} /></button>
         </div>
 
-        {mode === "create" && (
+        {(mode === "create" || projectMode !== "realEstate") && (
           <div className="mb-4">
-            <FormField label="Project mode">
-              <div className="grid grid-cols-2 gap-2">
-                <button type="button" onClick={() => setProjectMode("construction")}
-                  className="rounded-lg px-3 py-2.5 text-left"
-                  style={{
-                    background: projectMode === "construction" ? C.cyan : C.panel2,
-                    border: `1px solid ${projectMode === "construction" ? C.cyan : C.line}`,
-                  }}>
-                  <div className="font-body text-xs font-semibold" style={{ color: projectMode === "construction" ? C.onAccent : C.text }}>Construction</div>
-                  <div className="font-mono text-[9.5px] mt-0.5" style={{ color: projectMode === "construction" ? "rgba(255,255,255,0.85)" : C.faint }}>
-                    Week-over-week flight tracking &amp; progress reports
-                  </div>
-                </button>
-                <button type="button" onClick={() => setProjectMode("realEstate")}
-                  className="rounded-lg px-3 py-2.5 text-left"
-                  style={{
-                    background: projectMode === "realEstate" ? C.cyan : C.panel2,
-                    border: `1px solid ${projectMode === "realEstate" ? C.cyan : C.line}`,
-                  }}>
-                  <div className="font-body text-xs font-semibold" style={{ color: projectMode === "realEstate" ? C.onAccent : C.text }}>Real estate</div>
-                  <div className="font-mono text-[9.5px] mt-0.5" style={{ color: projectMode === "realEstate" ? "rgba(255,255,255,0.85)" : C.faint }}>
-                    Aerial listing photos &amp; a draft MLS description
-                  </div>
-                </button>
+            <FormField label="Project type">
+              <div className={`grid gap-2 ${mode === "create" ? "grid-cols-1 sm:grid-cols-3" : "grid-cols-2"}`}>
+                {[
+                  { id: "oneTime", title: "Single visit", desc: "One capture: site viewer, photos, ortho & PDF" },
+                  { id: "construction", title: "Construction", desc: "Repeat flights, week-over-week comparison" },
+                  { id: "realEstate", title: "Real estate", desc: "Aerial listing photos & a draft MLS description" },
+                ].filter((m) => mode === "create" || m.id !== "realEstate").map((m) => {
+                  const on = projectMode === m.id;
+                  return (
+                    <button key={m.id} type="button" onClick={() => setProjectMode(m.id)}
+                      className="rounded-lg px-3 py-2.5 text-left"
+                      style={{ background: on ? C.cyan : C.panel2, border: `1px solid ${on ? C.cyan : C.line}` }}>
+                      <div className="font-body text-xs font-semibold" style={{ color: on ? C.onAccent : C.text }}>{m.title}</div>
+                      <div className="font-mono text-[9.5px] mt-0.5" style={{ color: on ? "rgba(255,255,255,0.85)" : C.faint }}>{m.desc}</div>
+                    </button>
+                  );
+                })}
               </div>
             </FormField>
+            {mode === "edit" && initial?.mode !== projectMode && (
+              <p className="font-mono text-[10px] mt-2" style={{ color: C.faint }}>
+                {projectMode === "construction"
+                  ? "Its captures become the flights of a progress timeline, and new uploads are compared with the previous flight."
+                  : "The client page will show one capture at a time instead of comparisons. Nothing is deleted."}
+              </p>
+            )}
           </div>
         )}
 
@@ -2959,6 +3634,12 @@ function ProjectForm({ mode, initial, onCancel, onSave, onDelete }) {
             </select>
           </FormField>
           <div />
+          <div className="col-span-2 -mb-2">
+            <div className="font-mono text-[10px] uppercase tracking-widest" style={{ color: C.faint }}>Map pin (optional)</div>
+            <p className="font-body text-[11px] mt-0.5" style={{ color: C.faint }}>
+              Only used to match later uploads to this project by photo location. Leave blank if your photos don't carry GPS.
+            </p>
+          </div>
           <FormField label="Latitude">
             <input type="number" step="any" value={lat} onChange={(e) => setLat(e.target.value)}
               className="w-full rounded-lg px-3 py-2 font-body text-sm outline-none" style={inputStyle} />
@@ -3066,7 +3747,7 @@ function AdminControls({ sites, onCreate, onUpdate, onDelete, onImport }) {
                 </div>
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                <Badge tone={s.mode === "realEstate" ? "cyan" : "muted"}>{s.mode === "realEstate" ? "Real estate" : "Construction"}</Badge>
+                <Badge tone={normalizeMode(s.mode) === "construction" ? "muted" : "cyan"}>{MODE_LABEL[normalizeMode(s.mode)]}</Badge>
                 <Badge tone={s.clientAccessEnabled ? "ok" : "muted"}>{s.clientAccessEnabled ? "Client access on" : "Client access off"}</Badge>
                 <span className="font-mono text-[11px] tracking-widest hidden sm:inline" style={{ color: C.faint }}>{s.accessCode}</span>
                 <button onClick={() => setEditing(s.id)} className="btn-modern p-2 rounded-lg" style={{ background: C.panel2, border: `1px solid ${C.line}` }}>
@@ -3115,6 +3796,9 @@ export default function App() {
   const [dataError, setDataError] = useState(null);
   const [localOnlySites, setLocalOnlySites] = useState([]);
   const [importing, setImporting] = useState(false);
+  // Cloud saves of projects created a moment ago (in the receiving engine): a flight
+  // can only be stored once its project row exists.
+  const pendingCreates = useRef({});
 
   // Browser-only saving (no cloud sync): projects live in this browser's IndexedDB.
   // Once Supabase is configured it becomes the source of truth and this is skipped.
@@ -3233,7 +3917,8 @@ export default function App() {
     setSites((prev) => prev.map((s) => (s.id === siteId ? { ...s, _weeks: renumbered } : s)));
     if (supabaseMode) {
       const inserted = renumbered.find((w) => w.id === weekEntry.id) || weekEntry;
-      db.addFlight(siteId, inserted)
+      Promise.resolve(pendingCreates.current[siteId])
+        .then(() => db.addFlight(siteId, inserted))
         .then(() => db.updateFlightNumbers(siteId, renumbered.filter((w) => w.id !== weekEntry.id)))
         .catch((err) => setDataError(err.message));
     }
@@ -3297,11 +3982,17 @@ export default function App() {
     if (supabaseMode) db.updateFlightMedia(siteId, weekN, nextMedia).catch((err) => setDataError(err.message));
   };
 
-  const createProject = (data) => {
-    const project = makeNewProject(data, sites.map((s) => s.id));
+  // Adds a project that's already been built (by makeNewProject).
+  const addProject = (project) => {
     setSites((prev) => [...prev, project]);
-    if (supabaseMode) db.createSite(project).catch((err) => setDataError(err.message));
+    if (supabaseMode) {
+      const saving = db.createSite(project);
+      pendingCreates.current[project.id] = saving.catch(() => {});
+      saving.catch((err) => setDataError(err.message))
+        .finally(() => { delete pendingCreates.current[project.id]; });
+    }
   };
+  const createProject = (data) => addProject(makeNewProject(data, sites.map((s) => s.id)));
   const updateProject = (data) => {
     setSites((prev) => prev.map((s) => (s.id === data.id ? { ...s, ...data, icon: resolveIcon(data.iconKey) } : s)));
     if (supabaseMode) db.updateSite(data).catch((err) => setDataError(err.message));
@@ -3535,7 +4226,7 @@ export default function App() {
         )}
         {view === "ingest" && (
           <ReceivingEngine sites={sites} onIngested={handleIngested} onIngestedListing={handleIngestedListing}
-            onOpenSite={openSite} onGoToAdmin={() => setView("admin")} />
+            onCreateProject={addProject} onOpenSite={openSite} />
         )}
         {view === "quick" && <QuickCompare />}
         {view === "admin" && (

@@ -1,4 +1,5 @@
 import { supabase } from "./supabaseClient";
+import { photoListIsComplete } from "./capture";
 
 /* ------------------------------------------------------------------ */
 /*  Photo / attachment storage                                         */
@@ -157,7 +158,7 @@ function mapSiteRowToRaw(row, flightRows) {
     address: row.address,
     client: row.client,
     type: row.type,
-    mode: row.mode === "realEstate" ? "realEstate" : "construction",
+    mode: row.mode === "realEstate" || row.mode === "oneTime" ? row.mode : "construction",
     iconKey: row.icon_key,
     lat: row.lat,
     lon: row.lon,
@@ -234,7 +235,9 @@ export async function deleteSite(id) {
 }
 
 export async function addFlight(siteId, week) {
-  const photos = week.photos && week.photos.length
+  // A capture saved with only an orthomosaic has no photos on purpose; only older
+  // flights without a photo list get their cover image stored as a photo.
+  const photos = photoListIsComplete(week)
     ? week.photos
     : isDataUrl(week.dataUrl) ? [{ id: `${week.id}-hero`, dataUrl: week.dataUrl }] : [];
   const heroSrc = isDataUrl(photos[0]?.dataUrl) ? photos[0].dataUrl : isDataUrl(week.dataUrl) ? week.dataUrl : null;
