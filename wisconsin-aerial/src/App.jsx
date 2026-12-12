@@ -241,10 +241,16 @@ function renumberWeeksByDate(weeks) {
 // no backend in this build to safely hold an LLM API key, so this is a deterministic
 // template fill rather than a live model call. Same site+week always drafts the same
 // way, so re-generating is stable until the underlying data changes.
+// "Concrete", "Concrete and framing", "Concrete, framing and roofing".
+function listInWords(items) {
+  if (items.length <= 1) return items.join("");
+  return `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
+}
+
 function generateActivityNarrative(site, week) {
   const rng = mulberry32(hashStr(site.id + "-narrative-" + week.n));
   const pick = (arr) => arr[Math.floor(rng() * arr.length)];
-  const trades = week.trades && week.trades.length ? week.trades.join(", ") : null;
+  const trades = week.trades && week.trades.length ? listInWords(week.trades) : null;
 
   const opener = pick([
     `Flight W${week.n} (${week.date}) documents`,
@@ -252,7 +258,7 @@ function generateActivityNarrative(site, week) {
     `The ${week.date} flight over ${site.name} shows`,
   ]);
   const activity = trades
-    ? `active ${trades.toLowerCase()} work across the site`
+    ? `${trades.toLowerCase()} work`
     : `the site with no trade activity logged for this flight`;
   // Only states what the processing actually did for this flight (see
   // flightAnalysisSummary), never a blanket claim that imagery was aligned.
@@ -512,7 +518,7 @@ function FlightLogStrip({ weeks, selected, onToggle }) {
                   }} />
                 <div className="font-mono text-[10px]" style={{ color: isSel ? C.text : C.faint }}>W{w.n}</div>
                 <div className="font-mono text-[9px]" style={{ color: isSel ? C.muted : C.faint }}>{w.date}</div>
-                {w.real && <div className="live-dot font-mono text-[8px]" style={{ color: C.cyan }}>NEW</div>}
+                {w.real && i === weeks.length - 1 && <div className="live-dot font-mono text-[8px]" style={{ color: C.cyan }}>NEW</div>}
               </button>
             </React.Fragment>
           );
@@ -780,7 +786,7 @@ function MediaTypeGallery({ type, weekA, weekB }) {
         ) : (
           <div className="rounded-lg p-8 text-center font-mono text-xs flex items-center justify-center"
             style={{ background: C.panel2, color: C.faint, border: `1px dashed ${C.line}`, aspectRatio: `${W}/${H}` }}>
-            {type === "ortho" ? "No orthomosaic attached to this flight" : `No ${label.toLowerCase()} for this week`}
+            {type === "ortho" ? "No orthomosaic attached to this flight" : `No ${label.toLowerCase()} for this flight`}
           </div>
         )}
       </div>
@@ -792,6 +798,54 @@ function MediaTypeGallery({ type, weekA, weekB }) {
       <div className="grid grid-cols-2 gap-4">
         {renderColumn(weekA)}
         {renderColumn(weekB)}
+      </div>
+    </div>
+  );
+}
+
+// One flight on its own: what a client sees on a project's first flight, or when
+// they pick a single capture on the flight log. Nothing is compared here.
+function SingleFlightView({ week, note }) {
+  const [tab, setTab] = useState("still");
+  const items = tab === "still"
+    ? comparablePhotos(week).map((p) => ({ id: p.id, type: "still", url: p.dataUrl }))
+    : mediaForWeek(week, tab);
+  const meta = MEDIA_TABS.find((t) => t.id === tab);
+  return (
+    <div>
+      <div className="flex items-center gap-2 mb-4 flex-wrap">
+        {MEDIA_TABS.map((t) => (
+          <button key={t.id} onClick={() => setTab(t.id)}
+            className="btn-modern flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-body"
+            style={{
+              background: tab === t.id ? C.cyan : C.panel2,
+              color: tab === t.id ? C.onAccent : C.muted,
+              fontWeight: tab === t.id ? 600 : 400,
+            }}>
+            <t.icon size={13} /> {t.label}
+          </button>
+        ))}
+      </div>
+      <div className="fade-in-up rounded-xl p-4" style={{ background: C.panel, border: `1px solid ${C.line}` }}>
+        <div className="font-mono text-[11px] mb-3" style={{ color: C.faint }}>W{week.n} · {week.date}</div>
+        {items.length ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {items.map((m) => m.type === "video" ? (
+              <video key={m.id} src={m.url} controls className="w-full rounded-lg"
+                style={{ border: `1px solid ${C.line}`, aspectRatio: `${W}/${H}`, background: "#000" }} />
+            ) : (
+              <a key={m.id} href={m.url} target="_blank" rel="noreferrer">
+                <img src={m.url} className="w-full rounded-lg object-cover"
+                  style={{ border: `1px solid ${C.line}`, aspectRatio: `${W}/${H}` }} />
+              </a>
+            ))}
+          </div>
+        ) : (
+          <div className="rounded-lg p-8 text-center font-mono text-xs" style={{ background: C.panel2, color: C.faint, border: `1px dashed ${C.line}` }}>
+            {tab === "ortho" ? "No orthomosaic attached to this flight" : `No ${(meta?.label || tab).toLowerCase()} for this flight`}
+          </div>
+        )}
+        {note && <p className="font-mono text-[10px] mt-3" style={{ color: C.faint }}>{note}</p>}
       </div>
     </div>
   );
@@ -2488,8 +2542,9 @@ function ClientPortal({ site, mode, onExitPreview, initialTab = "interactive" })
             </div>
 
             {tab === "interactive" && selected.length < 2 ? (
-              <div className="no-print rounded-xl p-8 text-center font-body text-sm" style={{ background: C.panel, border: `1px solid ${C.line}`, color: C.muted }}>
-                {weeks.length === 1 ? "Only one capture so far — comparisons will appear after the next flight." : "Select one more capture above to compare."}
+              <div className="no-print">
+                <SingleFlightView week={weekA}
+                  note={weeks.length === 1 ? "Only one capture so far. Comparisons will appear after the next flight." : "Select a second capture on the flight log to compare the two."} />
               </div>
             ) : tab === "interactive" ? (
               <MediaWorkspace site={site} weekA={weekA} weekB={weekB} />
@@ -2530,7 +2585,7 @@ function ClientPortal({ site, mode, onExitPreview, initialTab = "interactive" })
             Flown &amp; processed by Wisconsin Aerial · questions go to your project pilot
           </span>
           <span className="font-mono text-[10px]" style={{ color: C.faint }}>
-            Report generated {site.mode === "realEstate" ? (site.listing?.capturedDate ?? "—") : (last?.date ?? "—")}
+            Latest capture {site.mode === "realEstate" ? (site.listing?.capturedDate ?? "—") : (last?.date ?? "—")}
           </span>
         </footer>
       </main>

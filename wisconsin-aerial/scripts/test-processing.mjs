@@ -90,6 +90,24 @@ function grayOf(rgba, w, h) {
     const w2 = warpRGBA(unchangedLater, W, H, invertH(res.H), W, H);
     const ch2 = detectChange(base, w2.data, w2.valid, W, H);
     check("no change reported when only the light changed", ch2.percent < 0.5, `${ch2.percent.toFixed(2)}%`);
+
+    // A big real change (a new slab covering ~20% of the frame) plus a duller day
+    // must not make unchanged coloured things read as change.
+    const bigLater = new Uint8ClampedArray(base);
+    for (let i = 0; i < W * H; i++) for (let k = 0; k < 3; k++) bigLater[i * 4 + k] = base[i * 4 + k] * 0.88 + 6;
+    const inSlab = (x, y) => x >= 150 && x < 550 && y >= 100 && y < 340;
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (inSlab(x, y)) {
+      const i = (y * W + x) * 4; bigLater[i] = 215; bigLater[i + 1] = 215; bigLater[i + 2] = 210;
+    }
+    const valid = new Uint8Array(W * H).fill(1);
+    const ch3 = detectChange(base, bigLater, valid, W, H);
+    let fp = 0, outside = 0;
+    for (let y = 4; y < H - 4; y++) for (let x = 4; x < W - 4; x++) {
+      if (x >= 146 && x < 554 && y >= 96 && y < 344) continue;
+      outside++; if (ch3.mask[y * W + x]) fp++;
+    }
+    check("a big change doesn't make unchanged ground read as change", fp / outside < 0.005,
+      `${((fp / outside) * 100).toFixed(2)}% of unchanged ground flagged`);
   }
 
   const other = makeScene(W, H, 1234);
