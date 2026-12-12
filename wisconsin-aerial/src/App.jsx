@@ -865,6 +865,9 @@ async function saveImage(url, filename) {
 function Lightbox({ site, items, index, onIndex, onClose }) {
   const [zoom, setZoom] = useState(1);
   const scroller = useRef(null);
+  // Mouse drag pans a zoomed image. A drag that moved must not also count as a click.
+  const drag = useRef(null);
+  const dragged = useRef(false);
   const item = items[index];
   useEffect(() => { setZoom(1); }, [index]);
   useEffect(() => {
@@ -896,7 +899,7 @@ function Lightbox({ site, items, index, onIndex, onClose }) {
   const btn = "btn-modern flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-mono text-[11px]";
   const btnStyle = { background: "rgba(255,255,255,0.1)", color: "#fff" };
   return (
-    <div className="no-print fixed inset-0 z-[60] flex flex-col" style={{ background: "rgba(8,12,20,0.94)" }}
+    <div className="no-print fixed inset-0 z-[60] flex flex-col" style={{ background: "rgba(8,12,20,0.97)" }}
       role="dialog" aria-modal="true" aria-label={`${KIND_LABEL[item.kind]} ${index + 1} of ${items.length}`}>
       <div className="flex items-center justify-between gap-2 px-3 py-2.5 flex-wrap" style={{ color: "#fff" }}>
         <div className="font-mono text-[11px]" style={{ color: "rgba(255,255,255,0.75)" }}>
@@ -917,12 +920,31 @@ function Lightbox({ site, items, index, onIndex, onClose }) {
         </div>
       </div>
       <div className="relative flex-1 min-h-0">
-        <div ref={scroller} className="absolute inset-0 overflow-auto">
+        <div ref={scroller} className="absolute inset-0 overflow-auto"
+          style={{ cursor: zoom > 1 ? "grab" : undefined }}
+          onPointerDown={(e) => {
+            dragged.current = false;
+            if (zoom <= 1 || e.pointerType !== "mouse" || e.button !== 0) return;
+            const el = scroller.current;
+            drag.current = { x: e.clientX, y: e.clientY, left: el.scrollLeft, top: el.scrollTop };
+            e.preventDefault();
+          }}
+          onPointerMove={(e) => {
+            const d = drag.current;
+            if (!d) return;
+            const dx = e.clientX - d.x, dy = e.clientY - d.y;
+            if (Math.abs(dx) + Math.abs(dy) > 4) dragged.current = true;
+            scroller.current.scrollLeft = d.left - dx;
+            scroller.current.scrollTop = d.top - dy;
+          }}
+          onPointerUp={() => { drag.current = null; }}
+          onPointerLeave={() => { drag.current = null; }}>
           <div style={{ width: `${zoom * 100}%`, height: `${zoom * 100}%`, minWidth: "100%", minHeight: "100%" }}
             className="flex items-center justify-center p-2">
             <img src={item.url} alt={`${KIND_LABEL[item.kind]} ${index + 1}`}
-              onClick={(e) => zoomAt(zoom === 1 ? 2 : 1, e)}
-              style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain", cursor: zoom === 1 ? "zoom-in" : "zoom-out",
+              draggable={false}
+              onClick={(e) => { if (dragged.current) { dragged.current = false; return; } zoomAt(zoom === 1 ? 2 : 1, e); }}
+              style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain", cursor: zoom === 1 ? "zoom-in" : "inherit",
                 width: zoom === 1 ? undefined : "100%", height: zoom === 1 ? undefined : "100%" }} />
           </div>
         </div>
@@ -2868,7 +2890,7 @@ function SiteCaptureReport({ site, week }) {
           <div className="grid grid-cols-4 gap-3 mb-6">
             {[
               { label: "Captured", value: week.date },
-              { label: "Photos", value: counts.photo },
+              { label: "Photos", value: counts.photo || "—" },
               { label: "Orthomosaic", value: counts.ortho ? "Included" : "—" },
               { label: "Site type", value: site.type || "—" },
             ].map((s) => (
@@ -2953,7 +2975,7 @@ function OneTimeClientBody({ site, tab, setTab }) {
     <>
       <div className="no-print grid grid-cols-2 md:grid-cols-4 gap-3 mb-8">
         <ClientStat icon={Calendar} label="Captured" value={week.date} />
-        <ClientStat icon={ImageIcon} label="Photos" value={counts.photo} />
+        <ClientStat icon={ImageIcon} label="Photos" value={counts.photo || "—"} />
         <ClientStat icon={Layers} label="Orthomosaic" value={counts.ortho ? "Included" : "—"} tone={counts.ortho ? "ok" : "muted"} />
         <ClientStat icon={Building2} label="Site type" value={site.type || "—"} />
       </div>
