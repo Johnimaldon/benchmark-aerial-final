@@ -11,6 +11,7 @@ import {
   ChevronLeft, ZoomIn, ZoomOut, Maximize2, UserPlus
 } from "lucide-react";
 import { isSupabaseConfigured } from "./lib/supabaseClient";
+import reportBanner from "./assets/wisconsin-aerial-banner.png";
 import * as db from "./lib/data";
 import { signInOperator, signOutOperator, getOperatorSession, onOperatorAuthChange } from "./lib/auth";
 import { compareImages, makeWorkingCopy, thumbnailVector, thumbDistance } from "./lib/compare";
@@ -116,10 +117,22 @@ const FONTS = `
   }
 }
 
+#print-root { display: none; }
 @media print {
-  body * { visibility: hidden; }
-  #printable-report, #printable-report * { visibility: visible; }
-  #printable-report { position: absolute; inset: 0; width: 100%; margin: 0; }
+  @page { margin: 10mm; }
+  html, body { background: #FFFFFF !important; height: auto !important; overflow: visible !important; }
+  * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  /* "Download PDF" copies the report into #print-root at the top of the page and
+     hides everything else, so nothing around it can cut the report to one page. */
+  body.printing > *:not(#print-root) { display: none !important; }
+  body.printing #print-root { display: block; }
+  #print-root #printable-report { border-radius: 0 !important; overflow: visible !important; }
+  #print-root img { break-inside: avoid; page-break-inside: avoid; max-height: 235mm; object-fit: contain; }
+  .print-keep { break-inside: avoid; page-break-inside: avoid; }
+  /* Fallback for Ctrl+P / Cmd+P without the button. */
+  body:not(.printing) * { visibility: hidden; }
+  body:not(.printing) #printable-report, body:not(.printing) #printable-report * { visibility: visible; }
+  body:not(.printing) #printable-report { position: absolute; left: 0; top: 0; width: 100%; margin: 0; overflow: visible !important; }
   .no-print { display: none !important; }
 }
 `;
@@ -2552,6 +2565,38 @@ function QuickCompare() {
 /* ------------------------------------------------------------------ */
 const INK = { text: "#12161C", muted: "#5B6672", faint: "#93A0AD", line: "#E4E7EB", panel: "#F7F8FA" };
 
+// Prints the report on this page as a PDF. The report is copied to the top level of
+// the page first: inside the app it sits in containers that can cut printing to one
+// page, while on its own it runs across as many pages as it needs.
+function printReport() {
+  const src = document.getElementById("printable-report");
+  if (!src) { window.print(); return; }
+  document.getElementById("print-root")?.remove();
+  const root = document.createElement("div");
+  root.id = "print-root";
+  root.appendChild(src.cloneNode(true));
+  document.body.appendChild(root);
+  document.body.classList.add("printing");
+  const cleanup = () => {
+    root.remove();
+    document.body.classList.remove("printing");
+    window.removeEventListener("afterprint", cleanup);
+  };
+  window.addEventListener("afterprint", cleanup);
+  // Let the copied images decode before the print dialog lays out the pages.
+  const imgs = Array.from(root.querySelectorAll("img"));
+  Promise.all(imgs.map((img) => (img.decode ? img.decode().catch(() => {}) : Promise.resolve())))
+    .then(() => window.print());
+}
+
+// The Wisconsin Aerial Imagery banner that heads every PDF report.
+function ReportBanner() {
+  return (
+    <img src={reportBanner} alt="Wisconsin Aerial Imagery" className="block w-full"
+      style={{ height: "auto", maxHeight: "none", objectFit: "cover" }} />
+  );
+}
+
 function PrintableReport({ site, weekA, weekB, weeks }) {
   const hasComparison = weekA.n !== weekB.n;
   const [imgA, setImgA] = useState(null);
@@ -2624,7 +2669,7 @@ function PrintableReport({ site, weekA, weekB, weeks }) {
           This is exactly how the PDF will lay out. "Download PDF" opens your browser's print dialog — choose
           "Save as PDF" as the destination.
         </p>
-        <button onClick={() => window.print()}
+        <button onClick={printReport}
           className="btn-modern flex items-center gap-2 px-4 py-2.5 rounded-lg font-body text-sm font-medium shrink-0"
           style={{ background: C.cyan, color: C.onAccent, boxShadow: "0 8px 24px -8px rgba(28,100,214,0.4)" }}>
           <Download size={15} /> Download PDF
@@ -2632,12 +2677,10 @@ function PrintableReport({ site, weekA, weekB, weeks }) {
       </div>
 
       <div id="printable-report" className="rounded-xl overflow-hidden" style={{ background: "#FFFFFF" }}>
+        <ReportBanner />
         <div className="p-8 md:p-10">
           <div className="flex items-center justify-between mb-8">
-            <div className="flex items-center gap-2">
-              <Logo size={26} />
-              <span className="font-display text-sm font-semibold" style={{ color: INK.text }}>Wisconsin Aerial</span>
-            </div>
+            <div className="font-mono text-[10px] tracking-widest" style={{ color: INK.muted }}>WISCONSIN-AERIAL.COM</div>
             <div className="text-right">
               <div className="font-mono text-[9px] tracking-widest" style={{ color: INK.faint }}>SITE PROGRESS REPORT</div>
               <div className="font-mono text-[8px] tracking-widest mt-0.5" style={{ color: C.cyan }}>PRECISION WEEK-OVER-WEEK DOCUMENTATION</div>
@@ -2781,7 +2824,7 @@ function RealEstateReport({ site }) {
           This is exactly how the PDF will lay out. "Download PDF" opens your browser's print dialog — choose
           "Save as PDF" as the destination.
         </p>
-        <button onClick={() => window.print()}
+        <button onClick={printReport}
           className="btn-modern flex items-center gap-2 px-4 py-2.5 rounded-lg font-body text-sm font-medium shrink-0"
           style={{ background: C.cyan, color: C.onAccent, boxShadow: "0 8px 24px -8px rgba(28,100,214,0.4)" }}>
           <Download size={15} /> Download PDF
@@ -2789,12 +2832,10 @@ function RealEstateReport({ site }) {
       </div>
 
       <div id="printable-report" className="rounded-xl overflow-hidden" style={{ background: "#FFFFFF" }}>
+        <ReportBanner />
         <div className="p-8 md:p-10">
           <div className="flex items-center justify-between mb-8">
-            <div className="flex items-center gap-2">
-              <Logo size={26} />
-              <span className="font-display text-sm font-semibold" style={{ color: INK.text }}>Wisconsin Aerial</span>
-            </div>
+            <div className="font-mono text-[10px] tracking-widest" style={{ color: INK.muted }}>WISCONSIN-AERIAL.COM</div>
             <div className="text-right">
               <div className="font-mono text-[9px] tracking-widest" style={{ color: INK.faint }}>AERIAL LISTING PACKAGE</div>
               <div className="font-mono text-[8px] tracking-widest mt-0.5" style={{ color: C.cyan }}>DRAFT — VERIFY BEFORE PUBLISHING</div>
@@ -2859,7 +2900,7 @@ function SiteCaptureReport({ site, week }) {
           This is exactly how the PDF will lay out. "Download PDF" opens your browser's print dialog — choose
           "Save as PDF" as the destination.
         </p>
-        <button onClick={() => window.print()}
+        <button onClick={printReport}
           className="btn-modern flex items-center gap-2 px-4 py-2.5 rounded-lg font-body text-sm font-medium shrink-0"
           style={{ background: C.cyan, color: C.onAccent, boxShadow: "0 8px 24px -8px rgba(28,100,214,0.4)" }}>
           <Download size={15} /> Download PDF
@@ -2867,12 +2908,10 @@ function SiteCaptureReport({ site, week }) {
       </div>
 
       <div id="printable-report" className="rounded-xl overflow-hidden" style={{ background: "#FFFFFF" }}>
+        <ReportBanner />
         <div className="p-8 md:p-10">
           <div className="flex items-center justify-between mb-8">
-            <div className="flex items-center gap-2">
-              <Logo size={26} />
-              <span className="font-display text-sm font-semibold" style={{ color: INK.text }}>Wisconsin Aerial</span>
-            </div>
+            <div className="font-mono text-[10px] tracking-widest" style={{ color: INK.muted }}>WISCONSIN-AERIAL.COM</div>
             <div className="font-mono text-[9px] tracking-widest" style={{ color: INK.faint }}>SITE CAPTURE REPORT</div>
           </div>
 
