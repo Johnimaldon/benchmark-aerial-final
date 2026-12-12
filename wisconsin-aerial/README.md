@@ -46,15 +46,30 @@ wisconsin-aerial/
     └── App.jsx            # Main application component
 ```
 
+## Project types
+
+- **Single visit:** one capture for a one-time client. Drop the flight's photos (and any
+  orthomosaic or panorama exported as JPG or PNG) into the Receiving engine and start the
+  project right there; no map pin or GPS needed. The client gets a site page with the
+  orthomosaic or best photo up top, every image full screen with zoom and download, your
+  notes, and a "Site capture report" PDF. If the client comes back for regular flights,
+  change the project type to Construction and the capture becomes the first flight.
+- **Construction:** repeat flights, lined up and compared week over week.
+- **Real estate:** aerial listing photos and a draft MLS description.
+
 ## How photo processing works
 
-Everything runs in the browser; there's no processing server.
+Everything runs in the browser; there's no processing server. GPS is optional
+throughout: it's used when photos carry it and skipped when they don't.
 
 - **Project matching:** the receiving engine reads the GPS position, capture time,
   height above takeoff and gimbal heading that the DJI Air 3S writes into each JPEG
   (`src/lib/exif.js`). The batch is matched to the project whose map pin is closest,
   if it's within the project's radius (`src/lib/geo.js`). No GPS or no nearby pin
-  means you pick the project yourself.
+  means you pick the project yourself, or start a new one in the same screen.
+- **File roles:** each dropped file is marked Photo, Orthomosaic or Panorama, guessed
+  from its name and camera data (`src/lib/capture.js`) and changeable before processing.
+  A capture can be a single orthomosaic with no loose photos.
 - **Web-size copies:** each photo is kept as a 2048 px JPEG (about 0.5 MB instead of
   the 10 to 20 MB original). Orthomosaics and panoramas attached to a flight are kept
   at up to 4096 px.
@@ -75,6 +90,7 @@ Self-checks for this code run in plain Node, with no install:
 
 ```bash
 node scripts/test-processing.mjs
+node scripts/test-capture.mjs
 ```
 
 ## Using the portal without cloud sync
