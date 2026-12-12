@@ -20,25 +20,19 @@ import { photoListIsComplete, guessFileRole } from "./lib/capture";
 import { matchSiteByGps, pairByGps, hasGps, formatDistance, batchCentre } from "./lib/geo";
 import { loadLocalSites, saveLocalSites, requestPersistentStorage } from "./lib/localStore";
 import { buildProjectFile, projectFileName, downloadJson, parseProjectFile, asCopy, PROJECT_FILE_EXT } from "./lib/projectFile";
+import { C, INK, W, H } from "./lib/theme";
+import { KIND_LABEL, captureItems, mediaForWeek, orthoImages, comparablePhotos } from "./lib/media";
+import { forClient, countOpenIssues, newId } from "./lib/annotations";
+import { normalizeLayout } from "./lib/reportLayout";
+import SiteMap, { useUnits } from "./pro/SiteMap";
+import ShareLinks from "./pro/ShareLinks";
+import ReportDocument from "./pro/ReportDocument";
+import ReportDesigner from "./pro/ReportDesigner";
 
 /* ------------------------------------------------------------------ */
 /*  Tokens                                                              */
 /* ------------------------------------------------------------------ */
-const C = {
-  bg: "#F3F8FE",
-  panel: "#FFFFFF",
-  panel2: "#EDF4FC",
-  line: "#DCE7F5",
-  cyan: "#1C64D6",
-  cyanDim: "#BBD6F7",
-  skySoft: "#7EC1FA",
-  orange: "#FF5D2E",
-  text: "#121826",
-  muted: "#5B6672",
-  faint: "#8B96A3",
-  ok: "#1C9A5B",
-  onAccent: "#FFFFFF",
-};
+// Colours (C), the report inks (INK) and thumbnail size (W, H) come from lib/theme.
 
 /* ------------------------------------------------------------------ */
 /*  Icon registry — lets project icons round-trip through localStorage */
@@ -159,7 +153,6 @@ function mulberry32(seed) {
 /*  Site data — projects are created from scratch via Admin controls;   */
 /*  there is no seeded demo data                                       */
 /* ------------------------------------------------------------------ */
-const W = 480, H = 300;
 
 /* ------------------------------------------------------------------ */
 /*  Access control & persistence — everything below runs client-side    */
@@ -416,12 +409,6 @@ function sceneCanvas(weekEntry) {
   return loadImageToCanvas(weekEntry.dataUrl);
 }
 
-// The photos a flight has to compare with: its full batch when it has one, else
-// its single hero image (flights added before multi-photo batches).
-function comparablePhotos(week) {
-  if (photoListIsComplete(week)) return week.photos.filter((p) => p.dataUrl);
-  return week.dataUrl ? [{ id: `${week.id || week.n}-hero`, dataUrl: week.dataUrl }] : [];
-}
 
 // Pairs each photo of the earlier flight with the photo of the later flight taken
 // from the same spot. Uses GPS (and gimbal heading) when both flights have it; for
@@ -830,20 +817,6 @@ function MediaTypeGallery({ type, weekA, weekB }) {
 // Everything one capture holds, in viewing order. Orthomosaics come first because
 // they show the whole site in one image; then the drone photos; then panoramas.
 // Videos are kept apart since they can't be zoomed or paged through.
-const KIND_LABEL = { ortho: "Orthomosaic", photo: "Photo", panorama: "Panorama" };
-function captureItems(week) {
-  if (!week) return { images: [], videos: [], counts: { ortho: 0, photo: 0, panorama: 0, video: 0 } };
-  const isImage = (m) => m.url && !String(m.url).startsWith("data:video");
-  const orthos = orthoImages(week).map((m) => ({ id: m.id, kind: "ortho", url: m.url, name: m.name }));
-  const photos = comparablePhotos(week).map((p) => ({ id: p.id, kind: "photo", url: p.dataUrl, name: p.name, takenAt: p.takenAt }));
-  const panos = mediaForWeek(week, "panorama").filter(isImage).map((m) => ({ id: m.id, kind: "panorama", url: m.url, name: m.name }));
-  const videos = mediaForWeek(week, "video");
-  return {
-    images: [...orthos, ...photos, ...panos],
-    videos,
-    counts: { ortho: orthos.length, photo: photos.length, panorama: panos.length, video: videos.length },
-  };
-}
 
 function downloadName(site, item, index) {
   const base = slugify(site?.name || "site") || "site";
@@ -1248,7 +1221,7 @@ function ShareModal({ site, cloudSync, onExport, onClose, onPreview }) {
 
   return (
     <div className="glass fixed inset-0 z-50 flex items-center justify-center p-5" style={{ background: "rgba(18,24,38,0.45)" }} onClick={onClose}>
-      <div onClick={(e) => e.stopPropagation()} className="fade-in-up w-full max-w-md rounded-2xl p-6"
+      <div onClick={(e) => e.stopPropagation()} className="fade-in-up w-full max-w-md rounded-2xl p-6 max-h-[90vh] overflow-y-auto"
         style={{ background: C.panel, border: `1px solid ${C.line}`, boxShadow: "0 24px 60px -20px rgba(18,24,38,0.35)" }}>
         <div className="flex items-center justify-between mb-4">
           <div className="flex items-center gap-2">
@@ -1258,15 +1231,19 @@ function ShareModal({ site, cloudSync, onExport, onClose, onPreview }) {
           <button onClick={onClose}><X size={16} color={C.faint} /></button>
         </div>
         {cloudSync ? (
-          <p className="font-body text-sm mb-4" style={{ color: C.muted }}>
-            Anyone with this access code gets a read-only view of <span style={{ color: C.text }}>{site.name}</span> on any
-            device: flight history, side-by-side captures, and measured change. No account, and no access to your other projects.
-          </p>
+          <>
+            <ShareLinks site={site} />
+            <p className="font-body text-sm mb-3" style={{ color: C.muted }}>
+              Or give your client the access code. Anyone with it gets a read-only view of <span style={{ color: C.text }}>{site.name}</span> on any
+              device: flight history, side-by-side captures, notes you share and the PDF. No account, and no access to your other projects.
+            </p>
+          </>
         ) : (
           <div className="font-body text-sm mb-4 space-y-2" style={{ color: C.muted }}>
             <p>
               Cloud sync isn't set up, so an access code only opens <span style={{ color: C.text }}>{site.name}</span> in
-              this browser. It won't work on your client's device.
+              this browser, and share links that open on any device aren't available yet. They need the free cloud storage
+              (Supabase) switched on; the setup steps are in the portal's supabase/README.md.
             </p>
             <p>
               To share it for free, send your client the <strong>project file</strong>. They open the portal, choose
@@ -1630,8 +1607,47 @@ function VisitPicker({ weeks, value, onChange }) {
   );
 }
 
-function SiteDetail({ site, onBack, onPreviewClient, onGoToIngest, onUpdateTrades, onUpdateNote, onAddMedia, onRemoveMedia, onUpdateListingDescription, cloudSync, onExport }) {
+const NO_WEEKS = [];
+
+// The report designer with a live preview. Construction reports compare the latest
+// two flights here; the client's PDF compares the flights they pick.
+function DesignerTab({ site, onSaveReport, saveError }) {
+  const weeks = site._weeks || [];
+  const mode = normalizeMode(site.mode);
+  const weekB = weeks[weeks.length - 1];
+  const weekA = weeks.length >= 2 ? weeks[weeks.length - 2] : weekB;
+  const constructionWeeks = mode === "construction" ? weeks : NO_WEEKS;
+  const { loading, data } = useConstructionReportData(site, mode === "construction" ? weekA : null,
+    mode === "construction" ? weekB : null, constructionWeeks);
+  const [units] = useUnits();
+  if (mode === "construction" && !weekB) {
+    return (
+      <div className="rounded-xl p-8 text-center font-body text-sm" style={{ background: C.panel, border: `1px solid ${C.line}`, color: C.muted }}>
+        Add the first capture to design this project's report.
+      </div>
+    );
+  }
+  if (mode === "construction" && (loading || !data)) return <ReportLoading />;
+  const reportData = { bannerUrl: reportBanner, ...(mode === "construction" ? data : mode === "oneTime" ? { week: weekB } : {}) };
+  return (
+    <div>
+      {mode === "construction" && (
+        <p className="font-mono text-[10px] mb-3" style={{ color: C.faint }}>
+          The preview compares the latest two flights. Your client's PDF compares whichever flights they pick.
+        </p>
+      )}
+      <ReportDesigner site={site} layout={site.report} onChange={(layout) => onSaveReport(site.id, layout)}
+        data={reportData} annotations={site.annotations || []} scales={site.scales || {}} units={units}
+        onDownload={printReport} saveError={saveError} />
+    </div>
+  );
+}
+
+function SiteDetail({ site, onBack, onPreviewClient, onGoToIngest, onUpdateTrades, onUpdateNote, onAddMedia, onRemoveMedia, onUpdateListingDescription, cloudSync, onExport, pro }) {
   const weeks = site._weeks;
+  const [section, setSection] = useState("imagery");
+  useEffect(() => { setSection("imagery"); }, [site.id]);
+  const openIssues = countOpenIssues(site.annotations || []);
   const [selected, setSelected] = useState(() =>
     weeks.length >= 2 ? [weeks[weeks.length - 2].n, weeks[weeks.length - 1].n] : weeks.length === 1 ? [weeks[0].n] : []
   );
@@ -1678,11 +1694,38 @@ function SiteDetail({ site, onBack, onPreviewClient, onGoToIngest, onUpdateTrade
           </button>
         </div>
       </div>
-      <div className="font-mono text-xs mb-6 flex items-center gap-1.5" style={{ color: C.faint }}>
+      <div className="font-mono text-xs mb-5 flex items-center gap-1.5" style={{ color: C.faint }}>
         <MapPin size={12} /> {site.address}
       </div>
 
-      {site.mode === "realEstate" ? (
+      <div className="flex items-center gap-1 mb-5 rounded-lg p-1 w-fit flex-wrap" style={{ background: C.panel2, border: `1px solid ${C.line}` }}>
+        {[
+          { id: "imagery", label: "Imagery", icon: ImageIcon },
+          ...(site.mode === "realEstate" ? [] : [{ id: "markup", label: "Markup & measure", icon: MapPin, badge: openIssues }]),
+          { id: "report", label: "Report", icon: FileText },
+        ].map((t) => (
+          <button key={t.id} onClick={() => setSection(t.id)}
+            className="btn-modern flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-body"
+            style={{ background: section === t.id ? C.cyan : "transparent", color: section === t.id ? "#FFFFFF" : C.muted, fontWeight: section === t.id ? 600 : 400 }}>
+            <t.icon size={13} /> {t.label}
+            {t.badge > 0 && (
+              <span className="ml-0.5 px-1.5 rounded-full font-mono text-[10px]"
+                style={{ background: section === t.id ? "rgba(255,255,255,0.25)" : C.orange, color: "#FFFFFF" }}>{t.badge}</span>
+            )}
+          </button>
+        ))}
+      </div>
+
+      {section === "markup" && site.mode !== "realEstate" ? (
+        <SiteMap site={site} role="pilot" annotations={site.annotations || []} scales={site.scales || {}}
+          onSaveAnnotation={(a) => pro.onSaveAnnotation(site.id, a)}
+          onDeleteAnnotation={(id) => pro.onDeleteAnnotation(site.id, id)}
+          onSaveScale={(key, scale) => pro.onSaveScale(site.id, key, scale)}
+          onComment={(id, body) => pro.onPilotComment(site.id, id, body)}
+          saveError={pro.error} />
+      ) : section === "report" ? (
+        <DesignerTab site={site} onSaveReport={pro.onSaveReport} saveError={pro.error} />
+      ) : site.mode === "realEstate" ? (
         <RealEstateBody site={site} onGoToIngest={onGoToIngest} onUpdateDescription={onUpdateListingDescription} />
       ) : site.mode === "oneTime" ? (
         <OneTimeBody site={site} onGoToIngest={onGoToIngest} onUpdateNote={onUpdateNote}
@@ -1873,16 +1916,6 @@ const MEDIA_TABS = [
 ];
 const EXTRA_MEDIA_TYPES = MEDIA_TABS.filter((t) => t.id !== "still");
 
-// Attachments of one type for a flight. The Ortho tab shows only orthomosaics that
-// were actually attached (exported from mapping software); the app doesn't stitch
-// one itself.
-function mediaForWeek(week, type) {
-  return (week.media || []).filter((m) => m.type === type);
-}
-
-function orthoImages(week) {
-  return mediaForWeek(week, "ortho").filter((m) => m.url && !m.url.startsWith("data:video"));
-}
 
 // The latest flight on this project captured on or before the given date: the one a
 // new batch is compared against.
@@ -2055,6 +2088,8 @@ function ReceivingEngine({ sites, onIngested, onIngestedListing, onCreateProject
           id: `${target.id}-${isRealEstate ? "listing" : "cap"}-${Date.now()}-${i}`,
           dataUrl: copy.dataUrl,
           name: r.name,
+          width: copy.width,
+          height: copy.height,
           ...(hasGps(m) ? { lat: m.lat, lon: m.lon } : {}),
           ...(Number.isFinite(m.altitude) ? { altitude: m.altitude } : {}),
           ...(Number.isFinite(m.relAltitude) ? { relAltitude: m.relAltitude } : {}),
@@ -2563,7 +2598,6 @@ function QuickCompare() {
 /* ------------------------------------------------------------------ */
 /*  Printable PDF report — light "paper" layout, driven by window.print */
 /* ------------------------------------------------------------------ */
-const INK = { text: "#12161C", muted: "#5B6672", faint: "#93A0AD", line: "#E4E7EB", panel: "#F7F8FA" };
 
 // Prints the report on this page as a PDF. The report is copied to the top level of
 // the page first: inside the app it sits in containers that can cut printing to one
@@ -2589,28 +2623,16 @@ function printReport() {
     .then(() => window.print());
 }
 
-// The Wisconsin Aerial Imagery banner that heads every PDF report.
-function ReportBanner() {
-  return (
-    <img src={reportBanner} alt="Wisconsin Aerial Imagery" className="block w-full"
-      style={{ height: "auto", maxHeight: "none", objectFit: "cover" }} />
-  );
-}
-
-function PrintableReport({ site, weekA, weekB, weeks }) {
-  const hasComparison = weekA.n !== weekB.n;
-  const [imgA, setImgA] = useState(null);
-  const [imgB, setImgB] = useState(null);
-  const [merged, setMerged] = useState(null);
-  const [pct, setPct] = useState(null);
-  const [allCaptures, setAllCaptures] = useState([]);
-  const [loading, setLoading] = useState(true);
-
-  const [cmp, setCmp] = useState(null);
+// Works out what the construction report shows for the selected flights: the
+// before and after photos, the change highlight and figure, and every capture.
+function useConstructionReportData(site, weekA, weekB, weeks) {
+  const hasComparison = !!(weekA && weekB && weekA.n !== weekB.n);
+  const [state, setState] = useState({ loading: true, data: null });
 
   useEffect(() => {
+    if (!weekB) { setState((s) => (s.loading || s.data ? { loading: false, data: null } : s)); return; }
     let cancelled = false;
-    setLoading(true);
+    setState((s) => ({ ...s, loading: true }));
     (async () => {
       let mergeUrl = null, result = null, bOnly = null;
 
@@ -2640,28 +2662,40 @@ function PrintableReport({ site, weekA, weekB, weeks }) {
       }));
 
       if (cancelled) return;
-      setCmp(result);
-      setImgA(result ? result.aUrl : null);
-      setImgB(result ? result.bUrl : bOnly);
-      setMerged(mergeUrl);
-      setPct(result && result.aligned ? result.percent : null);
-      setAllCaptures(captures);
-      setLoading(false);
-    })();
+      setState({
+        loading: false,
+        data: {
+          weekA, weekB, weeks, hasComparison,
+          cmp: result,
+          imgA: result ? result.aUrl : null,
+          imgB: result ? result.bUrl : bOnly,
+          merged: mergeUrl,
+          pct: result && result.aligned ? result.percent : null,
+          captures,
+          summaryText: weekB.note || generateActivityNarrative(site, weekB),
+        },
+      });
+    })().catch(() => { if (!cancelled) setState({ loading: false, data: null }); });
     return () => { cancelled = true; };
-  }, [site, weekA, weekB, weeks, hasComparison]);
+    // Only the flights matter here; edits to markup or the report layout don't redo the comparison.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [site.id, weekA, weekB, weeks, hasComparison]);
 
-  const today = new Date().toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" });
+  return state;
+}
 
-  if (loading || !imgB) {
-    return (
-      <div className="rounded-xl p-10 flex items-center justify-center gap-2 font-mono text-xs"
-        style={{ background: C.panel, border: `1px solid ${C.line}`, color: C.muted }}>
-        <Loader2 size={14} className="animate-spin" /> Building printable report…
-      </div>
-    );
-  }
+function ReportLoading() {
+  return (
+    <div className="rounded-xl p-10 flex items-center justify-center gap-2 font-mono text-xs"
+      style={{ background: C.panel, border: `1px solid ${C.line}`, color: C.muted }}>
+      <Loader2 size={14} className="animate-spin" /> Building printable report…
+    </div>
+  );
+}
 
+// The PDF as the client gets it: the layout the pilot designed, or the standard one.
+function ReportView({ site, data }) {
+  const [units] = useUnits();
   return (
     <div>
       <div className="no-print flex items-center justify-between mb-4 flex-wrap gap-3">
@@ -2675,127 +2709,16 @@ function PrintableReport({ site, weekA, weekB, weeks }) {
           <Download size={15} /> Download PDF
         </button>
       </div>
-
-      <div id="printable-report" className="rounded-xl overflow-hidden" style={{ background: "#FFFFFF" }}>
-        <ReportBanner />
-        <div className="p-8 md:p-10">
-          <div className="flex items-center justify-between mb-8">
-            <div className="font-mono text-[10px] tracking-widest" style={{ color: INK.muted }}>WISCONSIN-AERIAL.COM</div>
-            <div className="text-right">
-              <div className="font-mono text-[9px] tracking-widest" style={{ color: INK.faint }}>SITE PROGRESS REPORT</div>
-              <div className="font-mono text-[8px] tracking-widest mt-0.5" style={{ color: C.cyan }}>PRECISION WEEK-OVER-WEEK DOCUMENTATION</div>
-            </div>
-          </div>
-
-          <div className="pb-6 mb-6" style={{ borderBottom: `1px solid ${INK.line}` }}>
-            <div className="font-mono text-[10px] uppercase tracking-widest mb-2" style={{ color: INK.faint }}>
-              Prepared for {site.client}
-            </div>
-            <h1 className="font-display text-2xl font-semibold mb-1" style={{ color: INK.text }}>{site.name}</h1>
-            <div className="font-mono text-xs" style={{ color: INK.muted }}>{site.address}</div>
-            <div className="font-mono text-[10px] mt-2" style={{ color: INK.faint }}>Report generated {today}</div>
-          </div>
-
-          <div className="grid grid-cols-4 gap-3 mb-6">
-            {[
-              { label: "Total flights", value: weeks.length },
-              { label: "Tracking since", value: weeks[0].date },
-              hasComparison
-                ? { label: "Comparing", value: `W${weekA.n} → W${weekB.n}` }
-                : { label: "Latest capture", value: `W${weekB.n} · ${weekB.date}` },
-              hasComparison
-                ? { label: "Area changed", value: pct !== null ? `${pct.toFixed(1)}%` : "Not measured", accent: pct !== null }
-                : { label: "Status", value: "Baseline flight" },
-            ].map((s) => (
-              <div key={s.label} className="rounded-lg p-3" style={{ background: INK.panel, border: `1px solid ${INK.line}` }}>
-                <div className="font-mono text-[8.5px] uppercase tracking-widest mb-1" style={{ color: INK.faint }}>{s.label}</div>
-                <div className="font-display text-base font-semibold" style={{ color: s.accent ? C.orange : INK.text }}>{s.value}</div>
-              </div>
-            ))}
-          </div>
-
-          <div className="rounded-lg p-4 mb-8" style={{ background: INK.panel, border: `1px solid ${INK.line}` }}>
-            <div className="font-mono text-[8.5px] uppercase tracking-widest mb-1.5" style={{ color: INK.faint }}>Site activity summary — W{weekB.n} ({weekB.date})</div>
-            <p className="font-body text-xs leading-relaxed" style={{ color: INK.text }}>
-              {weekB.note || generateActivityNarrative(site, weekB)}
-            </p>
-          </div>
-
-          {hasComparison && imgA ? (
-            <>
-              <div className="font-display text-sm font-semibold mb-3" style={{ color: INK.text }}>
-                Capture comparison — W{weekA.n} ({weekA.date}) to W{weekB.n} ({weekB.date})
-              </div>
-              <div className="grid grid-cols-2 gap-4 mb-6">
-                <div>
-                  <img src={imgA} className="w-full rounded-lg" style={{ border: `1px solid ${INK.line}` }} />
-                  <div className="font-mono text-[10px] mt-1.5" style={{ color: INK.muted }}>Before · W{weekA.n} · {weekA.date}</div>
-                </div>
-                <div>
-                  <img src={imgB} className="w-full rounded-lg" style={{ border: `1px solid ${INK.line}` }} />
-                  <div className="font-mono text-[10px] mt-1.5" style={{ color: INK.muted }}>After · W{weekB.n} · {weekB.date}</div>
-                </div>
-              </div>
-
-              {merged ? (
-                <>
-                  <div className="font-display text-sm font-semibold mb-3" style={{ color: INK.text }}>Change highlight</div>
-                  <img src={merged} className="w-full rounded-lg mb-1.5" style={{ border: `1px solid ${INK.line}` }} />
-                  <div className="font-mono text-[10px] mb-8" style={{ color: INK.muted }}>
-                    The later photo was lined up with the earlier one on {cmp.inlierCount} matching features. Orange marks
-                    ground that looks different: {pct.toFixed(1)}% of the area both photos cover. Shadows, vehicles and
-                    lighting can also show as change.
-                  </div>
-                </>
-              ) : (
-                <div className="font-mono text-[10px] mb-8" style={{ color: INK.muted }}>
-                  These two photos couldn't be lined up with each other, so this report shows them side by side without a
-                  change figure.
-                </div>
-              )}
-            </>
-          ) : (
-            <>
-              <div className="font-display text-sm font-semibold mb-3" style={{ color: INK.text }}>
-                Latest capture — W{weekB.n} ({weekB.date})
-              </div>
-              <img src={imgB} className="w-full rounded-lg mb-1.5" style={{ border: `1px solid ${INK.line}` }} />
-              <div className="font-mono text-[10px] mb-8" style={{ color: INK.muted }}>
-                {hasComparison
-                  ? "None of the photos in these two flights were taken from the same spot, so there's no side-by-side comparison for this selection."
-                  : "This is the only capture on record for the selection above, so there's no prior flight to compare it against yet. Once a second flight is logged, this report will include a comparison."}
-              </div>
-            </>
-          )}
-
-          <div className="font-display text-sm font-semibold mb-3" style={{ color: INK.text }}>
-            All flight captures ({allCaptures.length})
-          </div>
-          <div className="grid grid-cols-3 gap-3 mb-8">
-            {allCaptures.map((c) => (
-              <div key={c.n}>
-                <img src={c.url} className="w-full rounded-lg" style={{ border: `1px solid ${INK.line}`, aspectRatio: `${W}/${H}`, objectFit: "cover" }} />
-                <div className="font-mono text-[9.5px] mt-1.5" style={{ color: INK.text }}>W{c.n} · {c.date}</div>
-                <div className="font-mono text-[8.5px] mt-0.5" style={{ color: INK.muted }}>
-                  {c.trades.length ? c.trades.join(", ") : "No trades logged"}
-                </div>
-                {c.note && (
-                  <div className="font-body text-[8.5px] mt-1 leading-snug" style={{ color: INK.muted }}>{c.note}</div>
-                )}
-              </div>
-            ))}
-          </div>
-
-          <div className="pt-5 flex items-center justify-between flex-wrap gap-2" style={{ borderTop: `1px solid ${INK.line}` }}>
-            <span className="font-mono text-[9.5px]" style={{ color: INK.faint }}>
-              Flown &amp; processed by Wisconsin Aerial · imagery captured via DJI Air 3S
-            </span>
-            <span className="font-mono text-[9.5px]" style={{ color: INK.faint }}>Visual change detection, not a survey-grade measurement</span>
-          </div>
-        </div>
-      </div>
+      <ReportDocument site={site} layout={site.report} data={{ bannerUrl: reportBanner, ...data }}
+        annotations={site.annotations || []} scales={site.scales || {}} units={units} />
     </div>
   );
+}
+
+function PrintableReport({ site, weekA, weekB, weeks }) {
+  const { loading, data } = useConstructionReportData(site, weekA, weekB, weeks);
+  if (loading || !data?.imgB) return <ReportLoading />;
+  return <ReportView site={site} data={data} />;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2814,190 +2737,18 @@ function ClientStat({ icon: Icon, label, value, tone = "muted" }) {
 }
 
 function RealEstateReport({ site }) {
-  const listing = site.listing || { photos: [], capturedDate: null, description: "" };
-  const today = new Date().toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" });
-
-  return (
-    <div>
-      <div className="no-print flex items-center justify-between mb-4 flex-wrap gap-3">
-        <p className="font-mono text-[11px]" style={{ color: C.faint }}>
-          This is exactly how the PDF will lay out. "Download PDF" opens your browser's print dialog — choose
-          "Save as PDF" as the destination.
-        </p>
-        <button onClick={printReport}
-          className="btn-modern flex items-center gap-2 px-4 py-2.5 rounded-lg font-body text-sm font-medium shrink-0"
-          style={{ background: C.cyan, color: C.onAccent, boxShadow: "0 8px 24px -8px rgba(28,100,214,0.4)" }}>
-          <Download size={15} /> Download PDF
-        </button>
-      </div>
-
-      <div id="printable-report" className="rounded-xl overflow-hidden" style={{ background: "#FFFFFF" }}>
-        <ReportBanner />
-        <div className="p-8 md:p-10">
-          <div className="flex items-center justify-between mb-8">
-            <div className="font-mono text-[10px] tracking-widest" style={{ color: INK.muted }}>WISCONSIN-AERIAL.COM</div>
-            <div className="text-right">
-              <div className="font-mono text-[9px] tracking-widest" style={{ color: INK.faint }}>AERIAL LISTING PACKAGE</div>
-              <div className="font-mono text-[8px] tracking-widest mt-0.5" style={{ color: C.cyan }}>DRAFT — VERIFY BEFORE PUBLISHING</div>
-            </div>
-          </div>
-
-          <div className="pb-6 mb-6" style={{ borderBottom: `1px solid ${INK.line}` }}>
-            <div className="font-mono text-[10px] uppercase tracking-widest mb-2" style={{ color: INK.faint }}>
-              Prepared for {site.client}
-            </div>
-            <h1 className="font-display text-2xl font-semibold mb-1" style={{ color: INK.text }}>{site.name}</h1>
-            <div className="font-mono text-xs" style={{ color: INK.muted }}>{site.address}</div>
-            <div className="font-mono text-[10px] mt-2" style={{ color: INK.faint }}>
-              Report generated {today}{listing.capturedDate ? ` · Aerial capture ${listing.capturedDate}` : ""}
-            </div>
-          </div>
-
-          <div className="font-display text-sm font-semibold mb-3" style={{ color: INK.text }}>Aerial photos</div>
-          {listing.photos.length ? (
-            <div className="grid grid-cols-3 gap-3 mb-8">
-              {listing.photos.map((p) => (
-                <img key={p.id} src={p.dataUrl} className="w-full rounded-lg" style={{ border: `1px solid ${INK.line}`, aspectRatio: `${W}/${H}`, objectFit: "cover" }} />
-              ))}
-            </div>
-          ) : (
-            <div className="rounded-lg p-6 mb-8 text-center font-mono text-xs" style={{ background: INK.panel, color: INK.faint, border: `1px solid ${INK.line}` }}>
-              No aerial photos uploaded yet.
-            </div>
-          )}
-
-          <div className="font-display text-sm font-semibold mb-3" style={{ color: INK.text }}>Listing description</div>
-          <p className="font-body text-sm leading-relaxed mb-2" style={{ color: INK.text }}>
-            {listing.description || "No description drafted yet."}
-          </p>
-          <p className="font-mono text-[9.5px] mb-8" style={{ color: INK.faint }}>
-            Draft only — verify all lot, access, and proximity details before publishing to MLS.
-          </p>
-
-          <div className="pt-5 flex items-center justify-between flex-wrap gap-2" style={{ borderTop: `1px solid ${INK.line}` }}>
-            <span className="font-mono text-[9.5px]" style={{ color: INK.faint }}>
-              Flown &amp; processed by Wisconsin Aerial · imagery captured via DJI Air 3S
-            </span>
-            <span className="font-mono text-[9.5px]" style={{ color: INK.faint }}>Aerial reference only, not a survey or appraisal</span>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
+  return <ReportView site={site} data={{}} />;
 }
 
 // The PDF for a single-visit client: the site's main image (the orthomosaic when
 // there is one), the pilot's notes, and every photo from the capture.
 function SiteCaptureReport({ site, week }) {
-  const { images, counts } = captureItems(week);
-  const hero = images[0];
-  const rest = images.slice(1);
-  const today = new Date().toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" });
-  return (
-    <div>
-      <div className="no-print flex items-center justify-between mb-4 flex-wrap gap-3">
-        <p className="font-mono text-[11px]" style={{ color: C.faint }}>
-          This is exactly how the PDF will lay out. "Download PDF" opens your browser's print dialog — choose
-          "Save as PDF" as the destination.
-        </p>
-        <button onClick={printReport}
-          className="btn-modern flex items-center gap-2 px-4 py-2.5 rounded-lg font-body text-sm font-medium shrink-0"
-          style={{ background: C.cyan, color: C.onAccent, boxShadow: "0 8px 24px -8px rgba(28,100,214,0.4)" }}>
-          <Download size={15} /> Download PDF
-        </button>
-      </div>
-
-      <div id="printable-report" className="rounded-xl overflow-hidden" style={{ background: "#FFFFFF" }}>
-        <ReportBanner />
-        <div className="p-8 md:p-10">
-          <div className="flex items-center justify-between mb-8">
-            <div className="font-mono text-[10px] tracking-widest" style={{ color: INK.muted }}>WISCONSIN-AERIAL.COM</div>
-            <div className="font-mono text-[9px] tracking-widest" style={{ color: INK.faint }}>SITE CAPTURE REPORT</div>
-          </div>
-
-          <div className="pb-6 mb-6" style={{ borderBottom: `1px solid ${INK.line}` }}>
-            <div className="font-mono text-[10px] uppercase tracking-widest mb-2" style={{ color: INK.faint }}>
-              Prepared for {site.client}
-            </div>
-            <h1 className="font-display text-2xl font-semibold mb-1" style={{ color: INK.text }}>{site.name}</h1>
-            <div className="font-mono text-xs" style={{ color: INK.muted }}>{site.address}</div>
-            <div className="font-mono text-[10px] mt-2" style={{ color: INK.faint }}>
-              Aerial capture {week.date} · Report prepared {today}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-4 gap-3 mb-6">
-            {[
-              { label: "Captured", value: week.date },
-              { label: "Photos", value: counts.photo || "—" },
-              { label: "Orthomosaic", value: counts.ortho ? "Included" : "—" },
-              { label: "Site type", value: site.type || "—" },
-            ].map((s) => (
-              <div key={s.label} className="rounded-lg p-3" style={{ background: INK.panel, border: `1px solid ${INK.line}` }}>
-                <div className="font-mono text-[8.5px] uppercase tracking-widest mb-1" style={{ color: INK.faint }}>{s.label}</div>
-                <div className="font-display text-base font-semibold" style={{ color: INK.text }}>{s.value}</div>
-              </div>
-            ))}
-          </div>
-
-          {week.note && (
-            <div className="rounded-lg p-4 mb-8" style={{ background: INK.panel, border: `1px solid ${INK.line}` }}>
-              <div className="font-mono text-[8.5px] uppercase tracking-widest mb-1.5" style={{ color: INK.faint }}>Notes from your pilot</div>
-              <p className="font-body text-xs leading-relaxed whitespace-pre-line" style={{ color: INK.text }}>{week.note}</p>
-            </div>
-          )}
-
-          {hero ? (
-            <div className="mb-8" style={{ breakInside: "avoid" }}>
-              <div className="font-display text-sm font-semibold mb-3" style={{ color: INK.text }}>
-                {hero.kind === "ortho" ? "Orthomosaic" : "Site overview"}
-              </div>
-              <img src={hero.url} className="w-full rounded-lg mb-1.5" style={{ border: `1px solid ${INK.line}` }} />
-              <div className="font-mono text-[10px]" style={{ color: INK.muted }}>
-                {hero.kind === "ortho"
-                  ? "Top-down map of the site stitched from this flight's photos in mapping software."
-                  : `${KIND_LABEL[hero.kind]} from the ${week.date} flight.`}
-              </div>
-            </div>
-          ) : (
-            <div className="rounded-lg p-6 mb-8 text-center font-mono text-xs" style={{ background: INK.panel, color: INK.faint, border: `1px solid ${INK.line}` }}>
-              No imagery in this capture yet.
-            </div>
-          )}
-
-          {rest.length > 0 && (
-            <>
-              <div className="font-display text-sm font-semibold mb-3" style={{ color: INK.text }}>
-                More from this capture ({rest.length})
-              </div>
-              <div className="grid grid-cols-3 gap-3 mb-8">
-                {rest.map((m) => (
-                  <div key={m.id} style={{ breakInside: "avoid" }}>
-                    <img src={m.url} className="w-full rounded-lg" style={{ border: `1px solid ${INK.line}`, aspectRatio: `${W}/${H}`, objectFit: "cover" }} />
-                    {m.kind !== "photo" && (
-                      <div className="font-mono text-[8.5px] mt-1" style={{ color: INK.muted }}>{KIND_LABEL[m.kind]}</div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </>
-          )}
-
-          <div className="pt-5 flex items-center justify-between flex-wrap gap-2" style={{ borderTop: `1px solid ${INK.line}` }}>
-            <span className="font-mono text-[9.5px]" style={{ color: INK.faint }}>
-              Flown &amp; processed by Wisconsin Aerial · imagery captured via DJI Air 3S
-            </span>
-            <span className="font-mono text-[9.5px]" style={{ color: INK.faint }}>Aerial reference only, not a survey</span>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
+  return <ReportView site={site} data={{ week }} />;
 }
 
 // What a single-visit client sees: their site from this capture, the pilot's notes,
 // downloads, and the PDF.
-function OneTimeClientBody({ site, tab, setTab }) {
+function OneTimeClientBody({ site, tab, setTab, mapView, markCount }) {
   const weeks = site._weeks;
   const [visitN, setVisitN] = useState(weeks.length ? weeks[weeks.length - 1].n : null);
   const week = weeks.find((w) => w.n === visitN) || weeks[weeks.length - 1];
@@ -3024,6 +2775,7 @@ function OneTimeClientBody({ site, tab, setTab }) {
       <div className="no-print flex items-center gap-2 mb-5 rounded-lg p-1 w-fit" style={{ background: C.panel2, border: `1px solid ${C.line}` }}>
         {[
           { id: "interactive", label: "Site view", icon: Maximize2 },
+          { id: "map", label: markCount ? `Map & notes (${markCount})` : "Map & notes", icon: MapPin },
           { id: "pdf", label: "PDF report", icon: FileText },
         ].map((t) => (
           <button key={t.id} onClick={() => setTab(t.id)}
@@ -3034,7 +2786,9 @@ function OneTimeClientBody({ site, tab, setTab }) {
         ))}
       </div>
 
-      {tab === "interactive" ? (
+      {tab === "map" ? (
+        <div className="no-print">{mapView}</div>
+      ) : tab === "interactive" ? (
         <div className="no-print">
           {week.note && (
             <div className="rounded-xl p-4 mb-5" style={{ background: C.panel, border: `1px solid ${C.line}` }}>
@@ -3056,8 +2810,22 @@ function OneTimeClientBody({ site, tab, setTab }) {
   );
 }
 
-function ClientPortal({ site, mode, onExitPreview, initialTab = "interactive" }) {
+// commentsMode: "enabled" lets the viewer comment on shared notes; otherwise
+// commentsNote says why they can't.
+function ClientPortal({ site, mode, onExitPreview, initialTab = "interactive", onComment, commentsMode = "disabled", commentsNote = "" }) {
   const weeks = site._weeks;
+  const sharedMarks = forClient(site.annotations || []);
+  const mapView = (
+    <>
+      {mode === "preview" && (
+        <p className="font-mono text-[10px] mb-3" style={{ color: C.faint }}>
+          Your client sees the notes and measurements you marked as visible to them, and can measure on images that have a scale.
+        </p>
+      )}
+      <SiteMap site={site} role="client" annotations={sharedMarks} scales={site.scales || {}}
+        onComment={onComment} commentsMode={commentsMode} commentsNote={commentsNote} />
+    </>
+  );
   const [selected, setSelected] = useState(() =>
     weeks.length >= 2 ? [weeks[weeks.length - 2].n, weeks[weeks.length - 1].n] : weeks.length === 1 ? [weeks[0].n] : []
   );
@@ -3179,7 +2947,7 @@ function ClientPortal({ site, mode, onExitPreview, initialTab = "interactive" })
             )}
           </>
         ) : site.mode === "oneTime" ? (
-          <OneTimeClientBody site={site} tab={tab} setTab={setTab} />
+          <OneTimeClientBody site={site} tab={tab} setTab={setTab} mapView={mapView} markCount={sharedMarks.length} />
         ) : (
           <>
         <div className="no-print grid grid-cols-2 md:grid-cols-4 gap-3 mb-8">
@@ -3208,6 +2976,7 @@ function ClientPortal({ site, mode, onExitPreview, initialTab = "interactive" })
             <div className="no-print flex items-center gap-2 mb-5 rounded-lg p-1 w-fit" style={{ background: C.panel2, border: `1px solid ${C.line}` }}>
               {[
                 { id: "interactive", label: "Interactive report", icon: SlidersHorizontal },
+                { id: "map", label: sharedMarks.length ? `Map & notes (${sharedMarks.length})` : "Map & notes", icon: MapPin },
                 { id: "pdf", label: "PDF report", icon: FileText },
               ].map((t) => (
                 <button key={t.id} onClick={() => setTab(t.id)}
@@ -3218,7 +2987,9 @@ function ClientPortal({ site, mode, onExitPreview, initialTab = "interactive" })
               ))}
             </div>
 
-            {tab === "interactive" && selected.length < 2 ? (
+            {tab === "map" ? (
+              <div className="no-print">{mapView}</div>
+            ) : tab === "interactive" && selected.length < 2 ? (
               <div className="no-print">
                 <SingleFlightView site={site} week={weekA}
                   note={weeks.length === 1 ? "Only one capture so far. Comparisons will appear after the next flight." : "Select a second capture on the flight log to compare the two."} />
@@ -3280,7 +3051,7 @@ const ADMIN_PASSCODE = "AMDG";
 const MARKETING_SITE_URL = "https://www.wisconsin-aerial.com";
 const QUOTE_URL = "https://www.wisconsin-aerial.com/blank";
 
-function AccessGate({ sites, supabaseMode, onAdminLogin, onClientAccess, onOpenProjectFile }) {
+function AccessGate({ sites, supabaseMode, onAdminLogin, onClientAccess, onOpenProjectFile, notice }) {
   const [mode, setMode] = useState("choose");
   const [passcode, setPasscode] = useState("");
   const [email, setEmail] = useState("");
@@ -3366,6 +3137,12 @@ function AccessGate({ sites, supabaseMode, onAdminLogin, onClientAccess, onOpenP
             <div className="font-mono text-[9px] tracking-widest" style={{ color: C.faint }}>AERIAL</div>
           </div>
         </div>
+
+        {notice && (
+          <div className="mb-4 flex items-start gap-2 rounded-lg px-3 py-2.5 font-body text-xs" style={{ background: "#FFF7E6", border: "1px solid #F2C46D", color: "#7A5300" }}>
+            <AlertCircle size={14} className="shrink-0 mt-0.5" /> <span>{notice}</span>
+          </div>
+        )}
 
         {mode === "choose" && (
           <div className="space-y-2.5">
@@ -3796,6 +3573,13 @@ export default function App() {
   const [dataError, setDataError] = useState(null);
   const [localOnlySites, setLocalOnlySites] = useState([]);
   const [importing, setImporting] = useState(false);
+  const [proError, setProError] = useState(null);
+  const reportTimers = useRef({});
+  // A client share link: ?share=<token> in the address.
+  const [shareToken] = useState(() => {
+    try { return new URLSearchParams(window.location.search).get("share"); } catch { return null; }
+  });
+  const [shareNotice, setShareNotice] = useState(null);
   // Cloud saves of projects created a moment ago (in the receiving engine): a flight
   // can only be stored once its project row exists.
   const pendingCreates = useRef({});
@@ -3822,6 +3606,36 @@ export default function App() {
     return () => clearTimeout(t);
   }, [sites, supabaseMode]);
   useEffect(() => { persistSession(session); }, [session]);
+
+  // Opens the project a share link points at, on any device. The token is taken out
+  // of the address bar so it isn't left in the browser's history or bookmarks.
+  useEffect(() => {
+    if (!shareToken) return;
+    try {
+      const u = new URL(window.location.href);
+      u.searchParams.delete("share");
+      window.history.replaceState(null, "", `${u.pathname}${u.search}${u.hash}`);
+    } catch {}
+    if (!supabaseMode) {
+      setShareNotice("This share link needs the portal's cloud storage, which isn't switched on yet. Ask Wisconsin Aerial for an access code or the project file instead.");
+      return;
+    }
+    let cancelled = false;
+    setClientLoading(true);
+    db.getSiteByShareToken(shareToken)
+      .then((site) => {
+        if (cancelled) return;
+        if (!site) {
+          setShareNotice("This share link has expired or was turned off. Ask Wisconsin Aerial for a new link or an access code.");
+          return;
+        }
+        setClientSiteData(hydrateSite(site));
+        setSession({ role: "client", siteId: site.id, shareToken });
+      })
+      .catch((err) => { if (!cancelled) setShareNotice(friendlyCloudError(err, "Couldn't open that share link.")); })
+      .finally(() => { if (!cancelled) setClientLoading(false); });
+    return () => { cancelled = true; };
+  }, [shareToken, supabaseMode]);
 
   // Restores the operator's Supabase auth session on load and reacts to
   // sign-out happening elsewhere (another tab, an expired token).
@@ -3858,15 +3672,16 @@ export default function App() {
   // access code (not any secret token) is kept in this browser's session record
   // so the same SECURITY DEFINER lookup used at sign-in can run again.
   useEffect(() => {
-    if (!supabaseMode || session.role !== "client" || !session.accessCode || session.fromFile || clientSiteData) return;
+    if (!supabaseMode || session.role !== "client" || !(session.accessCode || session.shareToken) || session.fromFile || clientSiteData) return;
+    if (shareToken && session.shareToken === shareToken) return; // being opened by the effect above
     let cancelled = false;
     setClientLoading(true);
-    db.getSiteByAccessCode(session.accessCode)
+    (session.shareToken ? db.getSiteByShareToken(session.shareToken) : db.getSiteByAccessCode(session.accessCode))
       .then((site) => { if (!cancelled) setClientSiteData(site ? hydrateSite(site) : null); })
       .catch(() => { if (!cancelled) setClientSiteData(null); })
       .finally(() => { if (!cancelled) setClientLoading(false); });
     return () => { cancelled = true; };
-  }, [supabaseMode, session.role, session.accessCode, clientSiteData]);
+  }, [supabaseMode, session.role, session.accessCode, session.shareToken, clientSiteData]);
 
   // Projects created before cloud sync was switched on live only in this browser's
   // storage; surface them once the cloud list has loaded so they can be uploaded
@@ -3982,6 +3797,57 @@ export default function App() {
     if (supabaseMode) db.updateFlightMedia(siteId, weekN, nextMedia).catch((err) => setDataError(err.message));
   };
 
+  /* ---- Markup, measuring scales and report layouts ---- */
+  const patchSite = (siteId, fn) => setSites((prev) => prev.map((s) => (s.id === siteId ? fn(s) : s)));
+  const cloudSave = (promise) => promise
+    .then(() => setProError(null))
+    .catch((err) => setProError(friendlyCloudError(err, "Couldn't save that change.")));
+
+  const saveAnnotation = (siteId, a) => {
+    patchSite(siteId, (s) => {
+      const list = s.annotations || [];
+      const exists = list.some((x) => x.id === a.id);
+      return { ...s, annotations: exists ? list.map((x) => (x.id === a.id ? a : x)) : [...list, a] };
+    });
+    if (supabaseMode) cloudSave(Promise.resolve(pendingCreates.current[siteId]).then(() => db.upsertAnnotation(siteId, a)));
+  };
+  const deleteAnnotation = (siteId, id) => {
+    patchSite(siteId, (s) => ({ ...s, annotations: (s.annotations || []).filter((x) => x.id !== id) }));
+    if (supabaseMode) cloudSave(db.deleteAnnotation(id));
+  };
+  const saveScale = (siteId, key, scale) => {
+    const current = sites.find((s) => s.id === siteId)?.scales || {};
+    const next = { ...current };
+    if (scale) next[key] = scale; else delete next[key];
+    patchSite(siteId, (s) => ({ ...s, scales: next }));
+    if (supabaseMode) cloudSave(db.saveSiteExtras(siteId, { scales: next }));
+  };
+  const addCommentLocally = (siteId, annotationId, comment) => {
+    patchSite(siteId, (s) => ({
+      ...s,
+      annotations: (s.annotations || []).map((a) => (a.id === annotationId ? { ...a, comments: [...(a.comments || []), comment] } : a)),
+    }));
+  };
+  const pilotComment = async (siteId, annotationId, body) => {
+    if (supabaseMode) {
+      const c = await db.addPilotComment(siteId, annotationId, body);
+      addCommentLocally(siteId, annotationId, c);
+      return;
+    }
+    addCommentLocally(siteId, annotationId, { id: newId("c"), role: "pilot", name: "", body, at: new Date().toISOString() });
+  };
+  // Report layouts change with every click in the designer, so cloud saves wait for a pause.
+  const saveReport = (siteId, layout) => {
+    patchSite(siteId, (s) => ({ ...s, report: layout }));
+    if (!supabaseMode) return;
+    clearTimeout(reportTimers.current[siteId]);
+    reportTimers.current[siteId] = setTimeout(() => cloudSave(db.saveSiteExtras(siteId, { report: layout })), 800);
+  };
+  const proHandlers = {
+    onSaveAnnotation: saveAnnotation, onDeleteAnnotation: deleteAnnotation, onSaveScale: saveScale,
+    onPilotComment: pilotComment, onSaveReport: saveReport, error: proError,
+  };
+
   // Adds a project that's already been built (by makeNewProject).
   const addProject = (project) => {
     setSites((prev) => [...prev, project]);
@@ -4085,7 +3951,7 @@ export default function App() {
 
   if (session.role === null || (session.role === "client" && !clientAccessValid)) {
     return (
-      <AccessGate sites={sites} supabaseMode={supabaseMode}
+      <AccessGate sites={sites} supabaseMode={supabaseMode} notice={shareNotice}
         onAdminLogin={() => setSession({ role: "admin", siteId: null })}
         onClientAccess={(id, siteData, accessCode) => {
           if (siteData) setClientSiteData(hydrateSite(siteData));
@@ -4099,7 +3965,25 @@ export default function App() {
   }
 
   if (session.role === "client") {
-    return <ClientPortal site={clientSite} mode="client" onExitPreview={signOut} />;
+    let commentsMode = "enabled", commentsNote = "", onComment;
+    if (session.fromFile) {
+      commentsMode = "disabled";
+      commentsNote = "This project was opened from a file, so comments can't be sent from here. Contact Wisconsin Aerial about this note.";
+    } else if (supabaseMode) {
+      onComment = async (annotationId, body, name) => {
+        await db.addClientComment(clientSite.id, annotationId, name, body);
+        const fresh = await db.fetchClientAnnotations(clientSite.id).catch(() => null);
+        if (fresh) setClientSiteData((prev) => (prev ? { ...prev, annotations: fresh } : prev));
+      };
+    } else {
+      // Browser-only saving: the comment is kept with the project in this browser.
+      onComment = async (annotationId, body, name) => addCommentLocally(clientSite.id, annotationId,
+        { id: newId("c"), role: "client", name, body, at: new Date().toISOString() });
+    }
+    return (
+      <ClientPortal site={clientSite} mode="client" onExitPreview={signOut}
+        onComment={onComment} commentsMode={commentsMode} commentsNote={commentsNote} />
+    );
   }
 
   if (supabaseMode && sitesLoading) {
@@ -4117,7 +4001,8 @@ export default function App() {
     const previewSite = sites.find((s) => s.id === clientPreview.id);
     return (
       <ClientPortal site={previewSite} mode="preview" initialTab={clientPreview.tab}
-        onExitPreview={() => setClientPreview(null)} />
+        onExitPreview={() => setClientPreview(null)} commentsMode="disabled"
+        commentsNote="Your client can comment here. You can reply from Markup & measure on the project." />
     );
   }
 
@@ -4200,6 +4085,17 @@ export default function App() {
             </button>
           </div>
         )}
+        {supabaseMode && !sitesLoading && !db.proToolsReady && (
+          <div className="mb-4 flex items-start gap-2 px-3.5 py-2.5 rounded-xl font-body text-xs"
+            style={{ background: "#FFF7E6", border: "1px solid #F2C46D", color: "#7A5300" }}>
+            <AlertCircle size={14} className="shrink-0 mt-0.5" />
+            <span>
+              The portal's 0003 database update hasn't been run yet. In Supabase, open SQL Editor and run
+              supabase/migrations/0003_share_links_markup_reports.sql from the repository. Until then, share links, markup,
+              measuring scales and report designs can't be saved to the cloud.
+            </span>
+          </div>
+        )}
         {notice && (
           <div className="fade-in-up mb-4 flex items-center gap-2 px-3.5 py-2.5 rounded-xl font-body text-xs"
             style={{ background: C.panel2, border: `1px solid ${C.cyanDim}`, color: C.text }}>
@@ -4222,7 +4118,7 @@ export default function App() {
             onGoToIngest={() => setView("ingest")} onUpdateTrades={updateWeekTrades}
             onUpdateNote={updateWeekNote} onAddMedia={addWeekMedia} onRemoveMedia={removeWeekMedia}
             onUpdateListingDescription={updateListingDescription}
-            cloudSync={supabaseMode} onExport={exportProject} />
+            cloudSync={supabaseMode} onExport={exportProject} pro={proHandlers} />
         )}
         {view === "ingest" && (
           <ReceivingEngine sites={sites} onIngested={handleIngested} onIngestedListing={handleIngestedListing}

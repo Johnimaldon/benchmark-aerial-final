@@ -21,7 +21,15 @@ do this, the site keeps working exactly as it did before (admin passcode
    lets a client who has entered a project's access code see that project's
    photos, and no one else's.
 
+5. Do the same with `supabase/migrations/0003_share_links_markup_reports.sql`.
+   This adds client share links (a link that opens one project on any device,
+   no code to type), pins and notes on the imagery with client comments,
+   measuring scales, and saved report designs. It also closes a gap in 0001
+   that would have let someone other than you make a share link.
+
 You can re-run these scripts safely later if a future update adds to them.
+Run them in order. If you ever re-run 0002, run 0003 again after it, because
+0002 resets the photo rule that 0003 extends to share links.
 
 ## 1b. Turn on anonymous sign-ins (for client photo access)
 
@@ -31,6 +39,9 @@ project's photos.
 
 1. In Supabase, go to **Authentication** → **Sign In / Providers**.
 2. Turn on **Allow anonymous sign-ins** and save.
+
+Share links need this too: opening a link gives the browser the same kind of
+anonymous session, tied to that one project.
 
 If you skip this, clients still see project names, dates and figures, but no
 photos. Anonymous sessions can't see anything on their own: the database only
@@ -119,3 +130,11 @@ this portal, with three limits that matter here:
   clear a project's folder by hand under **Storage** → **site-media**.
 - If you don't set these variables, none of the above changes — the site
   quietly falls back to the original passcode + browser-storage behavior.
+- **Share links** (needs 0003): on a project, click **Share with client** →
+  **Make a link and copy it**. Links can expire after 7, 30 or 90 days, and
+  you can turn any link off from the same box. Anyone who has a link can open
+  that project, so send it only to your client.
+- **Markup & measure** (needs 0003): pins, notes and issue tags you mark as
+  visible show in the client's **Map & notes** tab, where they can comment.
+  Clients only ever see the notes you share and can't change them; comments
+  are limited to 60 an hour per visitor.
