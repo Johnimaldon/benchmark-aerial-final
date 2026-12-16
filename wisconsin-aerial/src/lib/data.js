@@ -1,5 +1,22 @@
 import { supabase } from "./supabaseClient";
 import { photoListIsComplete } from "./capture";
+import { cleanAnnotations, cleanScales } from "./annotations";
+
+// Share links, markup, scales and report layouts need the 0003 database update.
+// Until it's run, everything else keeps working and these say what to do.
+export const NEEDS_0003 = "This needs the portal's 0003 database update. In Supabase, open SQL Editor, "
+  + "run supabase/migrations/0003_share_links_markup_reports.sql from the repository, then try again.";
+
+function isMissing0003(err) {
+  const m = String(err?.message || err?.details || err || "");
+  return /scales|report_layout|annotation|share_grants|claim_shared_project|add_client_comment|client_annotations/i.test(m)
+    && /does not exist|could not find|schema cache|not found/i.test(m);
+}
+
+function explain(err) {
+  if (isMissing0003(err)) return new Error(NEEDS_0003);
+  return err instanceof Error ? err : new Error(err?.message || String(err));
+}
 
 /* ------------------------------------------------------------------ */
 /*  Photo / attachment storage                                         */
@@ -147,11 +164,32 @@ function mapFlightRowToWeek(row) {
   };
 }
 
+// Maps an `annotations` row (with its comments) to the app's markup shape.
+function mapAnnotationRow(row) {
+  const d = row.data || {};
+  const comments = row.annotation_comments || row.comments || [];
+  return {
+    ...d,
+    id: row.id,
+    imageKey: row.image_key,
+    kind: row.kind,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    comments: comments.map((c) => ({
+      id: c.id, role: c.author_role, name: c.author_name || "", body: c.body, at: c.created_at,
+    })).sort((a, b) => String(a.at).localeCompare(String(b.at))),
+  };
+}
+
+function mapAnnotationRows(rows) {
+  return cleanAnnotations((rows || []).map(mapAnnotationRow));
+}
+
 // Maps a `sites` row (+ its flights) back to the flat "raw" site shape that
 // hydrateSite() in App.jsx already knows how to turn into an app-ready site
 // (adds the resolved icon component). Keeping this shape identical to the
 // localStorage one means the rest of the app needs no changes to consume it.
-function mapSiteRowToRaw(row, flightRows) {
+function mapSiteRowToRaw(row, flightRows, annotationRows) {
   return {
     id: row.id,
     name: row.name,
@@ -166,6 +204,9 @@ function mapSiteRowToRaw(row, flightRows) {
     accessCode: row.access_code,
     clientAccessEnabled: row.client_access_enabled,
     listing: row.listing || { photos: [], capturedDate: null, description: "", descriptionMode: "manual" },
+    scales: cleanScales(row.scales),
+    report: row.report_layout || null,
+    annotations: mapAnnotationRows(annotationRows || row.annotations),
     _weeks: (flightRows || []).map(mapFlightRowToWeek).sort((a, b) => a.n - b.n),
   };
 }
@@ -176,13 +217,22 @@ async function currentOwnerId() {
   return data.user.id;
 }
 
+// Set when the 0003 update hasn't been run, so the app can say so once.
+export let proToolsReady = true;
+
 export async function fetchOperatorSites() {
-  const { data, error } = await supabase
+  let { data, error } = await supabase
     .from("sites")
-    .select("*, flights(*)")
+    .select("*, flights(*), annotations(*, annotation_comments(*))")
     .order("created_at", { ascending: true });
+  if (error && isMissing0003(error)) {
+    proToolsReady = false;
+    ({ data, error } = await supabase.from("sites").select("*, flights(*)").order("created_at", { ascending: true }));
+  } else if (!error) {
+    proToolsReady = true;
+  }
   if (error) throw error;
-  return resolveMedia(data.map((row) => mapSiteRowToRaw(row, row.flights)));
+  return resolveMedia(data.map((row) => mapSiteRowToRaw(row, row.flights, row.annotations)));
 }
 
 export async function createSite(appSite) {
@@ -208,6 +258,22 @@ export async function createSite(appSite) {
   });
   if (error) throw error;
   if (listingHasFiles) await updateListing(appSite.id, listing);
+  // Projects brought in from a file can already have markup, scales or a report.
+  const hasExtras = Object.keys(appSite.scales || {}).length || appSite.report || (appSite.annotations || []).length;
+  if (hasExtras) {
+    try {
+      await saveSiteExtras(appSite.id, { scales: appSite.scales || {}, report: appSite.report || null });
+      for (const a of appSite.annotations || []) {
+        await upsertAnnotation(appSite.id, a);
+        for (const c of a.comments || []) await insertComment(appSite.id, a.id, c);
+      }
+    } catch (err) {
+      // Without the 0003 update there's nowhere to keep these yet; the project
+      // itself still uploads, and the app shows the update notice.
+      if (err.message !== NEEDS_0003) throw err;
+      proToolsReady = false;
+    }
+  }
 }
 
 export async function updateSite(appSite) {
@@ -324,29 +390,38 @@ export async function getSiteByAccessCode(code) {
   }
   if (error) throw error;
   if (!data) return null;
-  const [raw] = await resolveMedia([mapSiteRowToRaw(data.site, data.flights)]);
+  const [raw] = await resolveMedia([mapSiteRowToRaw(data.site, data.flights, data.annotations)]);
   return raw;
 }
 
-// Share-link tokens (unguessable, optional expiry, revocable). The CRUD UI for
-// these lands with the navigation/sharing section; the table + RLS + this
-// read path already exist so that section is additive, not a schema change.
-export async function getSharedProject(token) {
-  const { data, error } = await supabase.rpc("get_shared_project", { p_token: token });
-  if (error) throw error;
+// Share links: an unguessable token in the portal's address. Opening one gives the
+// browser an anonymous session and a grant for that one project (0003 update), so
+// it works on any device, with no code to type. Links can expire and be revoked.
+export async function getSiteByShareToken(token) {
+  await ensureClientSession();
+  const { data, error } = await supabase.rpc("claim_shared_project", { p_token: token });
+  if (error) throw explain(error);
   if (!data) return null;
-  return mapSiteRowToRaw(data.site, data.flights);
+  const [raw] = await resolveMedia([mapSiteRowToRaw(data.site, data.flights, data.annotations)]);
+  return { ...raw, shareExpiresAt: data.share?.expires_at || null };
+}
+
+export function shareLinkUrl(token) {
+  const base = `${window.location.origin}${window.location.pathname}`;
+  return `${base}?share=${encodeURIComponent(token)}`;
 }
 
 export async function createShareLink(siteId, { expiresAt } = {}) {
   const ownerId = await currentOwnerId();
-  const token = crypto.randomUUID().replace(/-/g, "");
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  const token = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
   const { data, error } = await supabase
     .from("share_links")
     .insert({ site_id: siteId, token, created_by: ownerId, expires_at: expiresAt || null })
     .select()
     .single();
-  if (error) throw error;
+  if (error) throw explain(error);
   return data;
 }
 
@@ -356,11 +431,90 @@ export async function listShareLinks(siteId) {
     .select("*")
     .eq("site_id", siteId)
     .order("created_at", { ascending: false });
-  if (error) throw error;
+  if (error) throw explain(error);
   return data;
 }
 
 export async function revokeShareLink(id) {
   const { error } = await supabase.from("share_links").update({ revoked_at: new Date().toISOString() }).eq("id", id);
-  if (error) throw error;
+  if (error) throw explain(error);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Markup, scales and report layouts (0003)                           */
+/* ------------------------------------------------------------------ */
+export async function saveSiteExtras(siteId, { scales, report }) {
+  const patch = {};
+  if (scales !== undefined) patch.scales = scales || {};
+  if (report !== undefined) patch.report_layout = report || null;
+  const { error } = await supabase.from("sites").update(patch).eq("id", siteId);
+  if (error) throw explain(error);
+}
+
+function annotationData(a) {
+  return {
+    points: a.points, title: a.title || "", note: a.note || "", tag: a.tag, status: a.status,
+    clientVisible: a.clientVisible !== false,
+  };
+}
+
+export async function upsertAnnotation(siteId, a) {
+  const { error } = await supabase.from("annotations").upsert({
+    id: a.id,
+    site_id: siteId,
+    image_key: a.imageKey,
+    kind: a.kind,
+    data: annotationData(a),
+    created_at: a.createdAt || new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  });
+  if (error) throw explain(error);
+}
+
+export async function deleteAnnotation(id) {
+  const { error } = await supabase.from("annotations").delete().eq("id", id);
+  if (error) throw explain(error);
+}
+
+async function insertComment(siteId, annotationId, c) {
+  const { data, error } = await supabase.from("annotation_comments").insert({
+    annotation_id: annotationId,
+    site_id: siteId,
+    author_role: c.role === "client" ? "client" : "pilot",
+    author_name: c.name || null,
+    body: c.body,
+    ...(c.at ? { created_at: c.at } : {}),
+  }).select().single();
+  if (error) throw explain(error);
+  return { id: data.id, role: data.author_role, name: data.author_name || "", body: data.body, at: data.created_at };
+}
+
+export async function addPilotComment(siteId, annotationId, body, name = "") {
+  return insertComment(siteId, annotationId, { role: "pilot", name, body });
+}
+
+export async function deleteComment(id) {
+  const { error } = await supabase.from("annotation_comments").delete().eq("id", id);
+  if (error) throw explain(error);
+}
+
+export async function addClientComment(siteId, annotationId, name, body) {
+  const { data, error } = await supabase.rpc("add_client_comment", {
+    p_site_id: siteId, p_annotation_id: annotationId, p_name: name || "", p_body: body,
+  });
+  if (error) throw explain(error);
+  return { id: data.id, role: data.author_role, name: data.author_name || "", body: data.body, at: data.created_at };
+}
+
+// Fresh copy of the notes a client can see, with everyone's latest comments.
+export async function fetchClientAnnotations(siteId) {
+  const { data, error } = await supabase.rpc("client_annotations", { p_site_id: siteId });
+  if (error) throw explain(error);
+  return data ? mapAnnotationRows(data) : null;
+}
+
+export async function fetchOperatorAnnotations(siteId) {
+  const { data, error } = await supabase.from("annotations").select("*, annotation_comments(*)").eq("site_id", siteId);
+  if (error) throw explain(error);
+  return mapAnnotationRows(data);
 }

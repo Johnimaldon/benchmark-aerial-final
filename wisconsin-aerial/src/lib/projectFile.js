@@ -5,6 +5,9 @@
 // Every image and video is embedded in the file, so it opens with no account and
 // no internet connection beyond loading the portal itself.
 
+import { cleanAnnotations, cleanScales, remapAnnotations, remapScales, remapKey, newId as newMarkId } from "./annotations.js";
+import { normalizeLayout, remapLayout } from "./reportLayout.js";
+
 export const PROJECT_FILE_FORMAT = "wisconsin-aerial-project";
 export const PROJECT_FILE_VERSION = 1;
 export const PROJECT_FILE_EXT = ".waproject.json";
@@ -108,7 +111,15 @@ export function readProjectFile(parsed) {
   const listing = s.listing && typeof s.listing === "object"
     ? { ...s.listing, photos: cleanList(s.listing.photos, "dataUrl") }
     : s.listing ?? null;
-  return { ...s, listing, _weeks: weeks, exportedAt: parsed.exportedAt || null };
+  return {
+    ...s,
+    listing,
+    _weeks: weeks,
+    annotations: cleanAnnotations(s.annotations),
+    scales: cleanScales(s.scales),
+    report: s.report && typeof s.report === "object" ? normalizeLayout(s.report, s.mode) : null,
+    exportedAt: parsed.exportedAt || null,
+  };
 }
 
 export async function parseProjectFile(file) {
@@ -128,8 +139,17 @@ export function asCopy(site, newId, newAccessCode) {
   const weeks = site._weeks || [];
   const newIds = weeks.map((_, i) => `${newId}-flight-${stamp}-${i}`);
   const idMap = new Map(weeks.map((w, i) => [w.id, newIds[i]]).filter(([old]) => old));
+  // Markup, scales and report pictures point at flights by id (or "n<number>" for
+  // flights saved before ids existed), so they follow the renamed flights.
+  const keyMap = new Map(idMap);
+  weeks.forEach((w, i) => { if (!w.id && w.n != null) keyMap.set(`n${w.n}`, newIds[i]); });
+  const annotations = remapAnnotations(site.annotations, keyMap)
+    .map((a) => ({ ...a, id: newMarkId("a"), comments: (a.comments || []).map((c) => ({ ...c, id: newMarkId("c") })) }));
   return {
     ...site,
+    annotations,
+    scales: remapScales(site.scales, keyMap),
+    report: site.report ? remapLayout(site.report, (k) => remapKey(k, keyMap)) : site.report,
     id: newId,
     name: `${site.name} (imported)`,
     accessCode: newAccessCode,
